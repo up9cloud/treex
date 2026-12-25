@@ -109,7 +109,7 @@ Long lines are still clipped at the right edge, and a clipped tail cannot be sel
 
 The mouse wheel scrolls whichever pane it is over, and the divider between them drags: grab either of its two lines and the panes follow, down to 26 columns of tree and 46 of file. The width lasts as long as the session — closing the file and opening another keeps it — but treex persists nothing between runs, so a new one starts at the default share again.
 
-Below 72 columns there is no room for both, so the file takes the window — widen it and the tree is back. (`b` folds the tree away at any width.)
+Below 72 columns there is no room for both, so you are in one or the other: `↑↓` stays in the tree even as it lands on files, `→`, `Enter` or a click goes into the file, and `←` comes back out. `b` and `Tab` switch between the two.
 
 ### Both views follow one scroll position
 

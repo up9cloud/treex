@@ -176,7 +176,9 @@ async fn event_loop(
             viewer.is_some(),
             split,
             display.folded,
+            focus == Focus::Viewer,
         );
+        let single = !render::fits_both(size.width);
         let rows = panes.tree.map(render::inner).unwrap_or_default();
         let file = panes.viewer.map(render::inner).unwrap_or_default();
         let divider = panes.divider();
@@ -198,16 +200,20 @@ async fn event_loop(
             .and_then(|(area, showing)| viewer::scroll_zones(area, panes.tree.is_some(), showing));
         let tree_width = panes.tree.map(|pane| pane.width).unwrap_or_default();
         let page = file.height as usize;
-        let moved = snapshot.selected != revealed;
-        revealed = snapshot.selected;
-        offset = clamp_offset(
-            offset,
-            snapshot.selected.filter(|_| moved),
-            rows.height as usize,
-            snapshot.rows.len(),
-        );
+        // Off screen, either pane has no size to be measured against: the tree
+        // would come back scrolled, and a file wrapped to nothing.
+        if panes.tree.is_some() {
+            let moved = snapshot.selected != revealed;
+            revealed = snapshot.selected;
+            offset = clamp_offset(
+                offset,
+                snapshot.selected.filter(|_| moved),
+                rows.height as usize,
+                snapshot.rows.len(),
+            );
+        }
 
-        if let Some(showing) = &mut viewer {
+        if let (Some(showing), Some(_)) = (&mut viewer, panes.viewer) {
             let width = viewer::text_width(showing, picture_view.width, display.numbers);
             showing.wrap_to(display.wrap.then_some(width), display.marks, &theme);
             showing.scroll_to(snapshot.view_line, page);
@@ -223,7 +229,7 @@ async fn event_loop(
             focus,
             &display,
             snapshot.show_hidden,
-            panes.footer,
+            &panes,
         );
         // A frame of a zoomed picture is tens of kilobytes of color, and a drag
         // is dozens of events a second: drawing each one buries the next click
@@ -295,6 +301,7 @@ async fn event_loop(
                                 fold,
                                 zoom,
                                 scrollers,
+                                single,
                             },
                             offset,
                             opts,
@@ -356,6 +363,9 @@ async fn event_loop(
                         grab = None;
                         pan = None;
                     }
+                    // The key works from the tree too, where a single pane
+                    // leaves the picture no size to zoom in.
+                    Action::Zoom(_) if panes.viewer.is_none() => {}
                     Action::Zoom(step) => {
                         if let Some(picture) = viewer.as_mut().and_then(Viewer::picture_mut) {
                             picture.zoom(step, picture_view);
@@ -378,6 +388,17 @@ async fn event_loop(
                                 picture_view,
                             );
                             pan = Some((column, row));
+                        }
+                    }
+                    // With one pane there is nothing to fold beside it: the
+                    // same control goes to the other one.
+                    Action::Fold if single => {
+                        focus = match focus {
+                            Focus::Tree => Focus::Viewer,
+                            Focus::Viewer => Focus::Tree,
+                        };
+                        if focus == Focus::Viewer {
+                            use_file(&session, viewer.as_ref());
                         }
                     }
                     Action::Fold => {
@@ -543,6 +564,8 @@ struct Panes {
     /// Top, page up, page down and bottom, as `viewer::scroll_zones` lays
     /// them out.
     scrollers: Option<[Rect; 4]>,
+    /// The terminal is too narrow for both panes.
+    single: bool,
 }
 
 /// What a press that has not come back up yet took hold of.
@@ -581,10 +604,12 @@ fn status_line(
     focus: Focus,
     display: &Display,
     dotfiles: bool,
-    footer: Rect,
+    panes: &render::Panes,
 ) -> (ratatui::text::Line<'static>, ModeZones) {
     use ratatui::text::Span;
 
+    let footer = panes.footer;
+    let tree_shown = panes.tree.is_some();
     let mut zones = ModeZones::default();
     let mut spans = vec![Span::styled(" ", theme.status)];
     // The URL and whatever is open go first: a narrow terminal truncates the
@@ -646,8 +671,8 @@ fn status_line(
         // Lit for the same reason `# Line#` is: the tree is on screen. Which
         // makes the copy arrangement three dim indicators and one lit `c`.
         items.push((
-            format!("b {}", if display.folded { "»" } else { "«" }),
-            !display.folded,
+            format!("b {}", if tree_shown { "«" } else { "»" }),
+            tree_shown,
             Some(&mut zones.fold),
         ));
     }
@@ -1100,6 +1125,11 @@ fn handle_mouse(
                         path: row.path.to_path_buf(),
                     })
                 }
+                // Selecting would leave a single pane on the tree, and a
+                // pointer has no second gesture to go in with.
+                Some(row) if panes.single && !row.is_dir() => Action::Run(Command::View {
+                    path: Some(row.path.to_path_buf()),
+                }),
                 // One click is all it takes: selecting a file is what shows
                 // it, so there is no second gesture left to invent.
                 Some(row) => Action::Run(Command::Select {
@@ -1302,6 +1332,7 @@ mod tests {
                 fold: Rect::default(),
                 zoom: None,
                 scrollers: None,
+                single: false,
             },
             0,
             &TuiOptions::default(),
@@ -1334,6 +1365,41 @@ mod tests {
     }
 
     #[test]
+    fn a_press_goes_into_the_file_where_only_one_pane_fits() {
+        let snap = snapshot(
+            vec![row("dir", true, false), row("a.txt", false, false)],
+            0,
+            None,
+        );
+        let tap = |index| {
+            handle_mouse(
+                click(6, index),
+                &snap,
+                Panes {
+                    rows: Rect::new(0, 0, 40, 10),
+                    single: true,
+                    ..Panes::default()
+                },
+                0,
+                &TuiOptions::default(),
+                Held::Nothing,
+            )
+        };
+        assert_eq!(
+            tap(1),
+            Action::Run(Command::View {
+                path: Some("/root/a.txt".into())
+            })
+        );
+        assert_eq!(
+            tap(0),
+            Action::Run(Command::Toggle {
+                path: "/root/dir".into()
+            })
+        );
+    }
+
+    #[test]
     fn pressing_inside_the_file_pane_makes_it_the_subject() {
         let snap = snapshot(vec![row("a.txt", false, false)], 0, Some(0));
         let action = handle_mouse(
@@ -1347,6 +1413,7 @@ mod tests {
                 fold: Rect::default(),
                 zoom: None,
                 scrollers: None,
+                single: false,
             },
             0,
             &TuiOptions::default(),
@@ -1385,6 +1452,7 @@ mod tests {
                         fold: Rect::default(),
                         zoom: None,
                         scrollers: None,
+                        single: false,
                     },
                     0,
                     &TuiOptions::default(),
@@ -1488,7 +1556,8 @@ mod tests {
     /// are written — including past something as wide as a CJK path.
     #[test]
     fn the_mode_indicators_can_be_clicked() {
-        let footer = Rect::new(0, 9, 120, 1);
+        let panes = render::panes(Rect::new(0, 0, 120, 10), true, None, false, false);
+        let footer = panes.footer;
         let display = Display::new(true);
         let opts = TuiOptions {
             status_note: Some("中文路徑".into()),
@@ -1504,7 +1573,7 @@ mod tests {
             Focus::Tree,
             &display,
             true,
-            footer,
+            &panes,
         );
 
         for (zone, want) in [
@@ -1547,7 +1616,7 @@ mod tests {
             Focus::Tree,
             &display,
             true,
-            footer,
+            &panes,
         );
         assert_eq!(bare.fold.width, 0, "no file, so nothing to fold away from");
         assert_eq!(bare.numbers.width, 0);
@@ -1593,6 +1662,7 @@ mod tests {
                     fold,
                     zoom: None,
                     scrollers: None,
+                    single: false,
                 },
                 0,
                 &TuiOptions::default(),
@@ -1659,6 +1729,7 @@ mod tests {
             fold: Rect::default(),
             zoom: Some([minus, fit, plus, Rect::new(21, 9, 10, 1)]),
             scrollers: Some([1, 3, 5, 7].map(|y| Rect::new(59, y, 1, 1))),
+            single: false,
         };
         let run = |column| {
             handle_mouse(
@@ -1714,6 +1785,7 @@ mod tests {
             fold: Rect::default(),
             zoom: None,
             scrollers: None,
+            single: false,
         };
         let wheel = |column| MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -1747,20 +1819,30 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_gives_up_the_screen_when_it_cannot_have_half_of_it() {
-        let wide = render::panes(Rect::new(0, 0, 120, 30), true, None, false);
+    fn a_narrow_terminal_shows_the_pane_the_keyboard_is_in() {
+        let wide = render::panes(Rect::new(0, 0, 120, 30), true, None, false, false);
         assert!(wide.tree.is_some() && wide.viewer.is_some());
         assert!(
             wide.tree.unwrap().width >= render::TREE_MIN_WIDTH,
             "the tree never gets less than it can draw a path in"
         );
 
-        let narrow = render::panes(Rect::new(0, 0, 60, 30), true, None, false);
-        assert!(narrow.tree.is_none(), "60 columns cannot hold both panes");
-        assert_eq!(narrow.viewer.unwrap().width, 60);
+        let narrow =
+            |folded, reading| render::panes(Rect::new(0, 0, 60, 30), true, None, folded, reading);
+        // Folded is what `c` leaves behind; it must not strand the keyboard in
+        // a tree that is not drawn.
+        for folded in [false, true] {
+            let tree = narrow(folded, false);
+            assert!(tree.viewer.is_none(), "landing on a file is not entering");
+            assert_eq!(tree.tree.unwrap().width, 60);
+
+            let file = narrow(folded, true);
+            assert!(file.tree.is_none(), "60 columns cannot hold both panes");
+            assert_eq!(file.viewer.unwrap().width, 60);
+        }
 
         // Nothing open: the tree has it all, as it always did.
-        let closed = render::panes(Rect::new(0, 0, 120, 30), false, None, false);
+        let closed = render::panes(Rect::new(0, 0, 120, 30), false, None, false, false);
         assert!(closed.tree.is_some() && closed.viewer.is_none());
         assert_eq!(closed.tree.unwrap().width, 120);
     }
@@ -1779,6 +1861,7 @@ mod tests {
                 fold: Rect::default(),
                 zoom: None,
                 scrollers: None,
+                single: false,
             },
             0,
             &TuiOptions::default(),
@@ -1831,7 +1914,7 @@ mod tests {
     fn a_dragged_split_is_honored_and_kept_off_both_minimums() {
         let area = Rect::new(0, 0, 120, 30);
         let at = |split| {
-            render::panes(area, true, Some(split), false)
+            render::panes(area, true, Some(split), false, false)
                 .tree
                 .unwrap()
                 .width
@@ -1848,7 +1931,10 @@ mod tests {
         // Past the default cap, which only applies when nobody chose.
         assert!(at(90) > 60);
         assert_eq!(
-            render::panes(area, true, None, false).tree.unwrap().width,
+            render::panes(area, true, None, false, false)
+                .tree
+                .unwrap()
+                .width,
             30,
             "the default is a sidebar's share, not half the screen"
         );
@@ -1857,23 +1943,23 @@ mod tests {
     #[test]
     fn the_divider_sits_between_the_panes_and_is_gone_with_the_file() {
         let area = Rect::new(0, 0, 120, 30);
-        let panes = render::panes(area, true, Some(40), false);
+        let panes = render::panes(area, true, Some(40), false, false);
         assert_eq!(panes.divider(), Some((39, 40)));
         assert!(panes.on_divider(39) && panes.on_divider(40));
         assert!(!panes.on_divider(38) && !panes.on_divider(41));
 
         assert_eq!(
-            render::panes(area, false, None, false).divider(),
+            render::panes(area, false, None, false, false).divider(),
             None,
             "nothing to drag when the tree has the screen"
         );
         assert_eq!(
-            render::panes(Rect::new(0, 0, 60, 30), true, None, false).divider(),
+            render::panes(Rect::new(0, 0, 60, 30), true, None, false, true).divider(),
             None,
             "nor when the file has taken it"
         );
 
-        let folded = render::panes(area, true, None, true);
+        let folded = render::panes(area, true, None, true, false);
         assert!(
             folded.tree.is_none(),
             "folded away, however wide the window"

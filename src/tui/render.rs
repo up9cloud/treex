@@ -149,8 +149,8 @@ pub struct View<'a> {
 }
 
 /// Where the two panes are. The tree keeps the screen to itself until a file
-/// is open, and gives it up entirely when the terminal is too narrow to show
-/// both — a 40-column phone-sized window reads one thing at a time.
+/// is open. A terminal too narrow for both shows whichever one the keyboard is
+/// in, so entering a file and leaving it are what switch between them.
 pub struct Panes {
     /// Absent when the file pane has taken the whole body.
     pub tree: Option<Rect>,
@@ -161,6 +161,10 @@ pub struct Panes {
 /// Narrower than this and a pane is not worth drawing.
 pub const TREE_MIN_WIDTH: u16 = 26;
 pub const VIEWER_MIN_WIDTH: u16 = 46;
+
+pub fn fits_both(width: u16) -> bool {
+    width >= TREE_MIN_WIDTH + VIEWER_MIN_WIDTH
+}
 
 impl Panes {
     /// The columns the divider is drawn in: the tree's right border and the
@@ -179,19 +183,21 @@ impl Panes {
 }
 
 /// `split` is a tree width the user dragged the divider to; `None` takes the
-/// default share. Either way both panes keep their minimum.
-pub fn panes(area: Rect, viewing: bool, split: Option<u16>, folded: bool) -> Panes {
+/// default share. Either way both panes keep their minimum. `reading` is whether
+/// the keyboard is in the file, which only matters where one pane fits.
+pub fn panes(area: Rect, viewing: bool, split: Option<u16>, folded: bool, reading: bool) -> Panes {
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     let (body, footer) = (chunks[0], chunks[1]);
 
-    if !viewing {
+    let single = !fits_both(body.width);
+    if !viewing || (single && !reading) {
         return Panes {
             tree: Some(body),
             viewer: None,
             footer,
         };
     }
-    if folded || body.width < TREE_MIN_WIDTH + VIEWER_MIN_WIDTH {
+    if folded || single {
         return Panes {
             tree: None,
             viewer: Some(body),
@@ -220,7 +226,13 @@ pub fn inner(area: Rect) -> Rect {
 }
 
 pub fn draw(frame: &mut Frame, view: &View) {
-    let panes = panes(frame.area(), view.viewer.is_some(), view.split, view.folded);
+    let panes = panes(
+        frame.area(),
+        view.viewer.is_some(),
+        view.split,
+        view.folded,
+        view.reading,
+    );
 
     if let Some(area) = panes.tree {
         // The count sits with the path rather than at the far end of the
