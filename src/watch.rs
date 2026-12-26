@@ -38,6 +38,27 @@ pub fn watch(session: Arc<Session>, debounce: Duration) -> notify::Result<Watche
     Ok(Watcher { _inner: debouncer })
 }
 
+/// Whether an event only says that something was looked at.
+///
+/// inotify reports every open, including treex's own: refreshing a directory
+/// opens it, and so does the `git` that refresh runs. Reacting to those makes
+/// each refresh cause the next one, forever.
+fn is_read(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    matches!(kind, notify::EventKind::Access(access)
+        if *access != AccessKind::Close(AccessMode::Write))
+}
+
+/// Whether an event only says that a file's contents changed.
+fn is_rewrite(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode, ModifyKind};
+    matches!(
+        kind,
+        notify::EventKind::Modify(ModifyKind::Data(_))
+            | notify::EventKind::Access(AccessKind::Close(AccessMode::Write))
+    )
+}
+
 fn spawn_event_pump(
     session: Arc<Session>,
     rx: std::sync::mpsc::Receiver<notify_debouncer_full::DebounceEventResult>,
@@ -51,9 +72,7 @@ fn spawn_event_pump(
             let mut dirs: Vec<&Path> = Vec::new();
             let mut ignore_files: Vec<&Path> = Vec::new();
             let mut written: Vec<&Path> = Vec::new();
-            for event in &events {
-                // Reading the open file is itself an event, so a view re-reading
-                // on anything would chase its own tail.
+            for event in events.iter().filter(|event| !is_read(&event.kind)) {
                 let writes = matches!(
                     event.kind,
                     notify::EventKind::Create(_)
@@ -70,6 +89,16 @@ fn spawn_event_pump(
                     if writes && !written.contains(&path.as_path()) {
                         written.push(path);
                     }
+                    // New contents for a file already listed change no listing,
+                    // and a re-read costs a `git` each time. A log being
+                    // written would otherwise cost four a second.
+                    let listed = is_rewrite(&event.kind)
+                        && path.file_name() != Some(std::ffi::OsStr::new(".gitignore"))
+                        && !path.is_dir()
+                        && session.with_tree(|tree| tree.id_for_path(path).is_some());
+                    if listed {
+                        continue;
+                    }
                     let dir = if path.is_dir() {
                         path.as_path()
                     } else {
@@ -80,11 +109,8 @@ fn spawn_event_pump(
                     }
                     // A rule file rewrites what git says about everything below
                     // it while changing no listing at all, so the ordinary
-                    // refresh would find nothing to redraw. Reads do not count:
-                    // opening one in the viewer is an event too, and re-reading
-                    // a subtree for that would be absurd.
+                    // refresh would find nothing to redraw.
                     if path.file_name() == Some(std::ffi::OsStr::new(".gitignore"))
-                        && !matches!(event.kind, notify::EventKind::Access(_))
                         && !ignore_files.contains(&dir)
                     {
                         ignore_files.push(dir);
@@ -171,4 +197,32 @@ fn spawn_watch_sync(session: Arc<Session>, debouncer: Arc<Mutex<Debouncer>>) {
         synced_shape = shape;
         watched = sync_watches(&session, &debouncer, watched);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_read;
+    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RenameMode};
+    use notify::EventKind;
+
+    #[test]
+    fn looking_is_not_a_change() {
+        for access in [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+        ] {
+            assert!(is_read(&EventKind::Access(access)), "{access:?}");
+        }
+        for kind in [
+            EventKind::Any,
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+        ] {
+            assert!(!is_read(&kind), "{kind:?}");
+        }
+    }
 }
