@@ -94,7 +94,8 @@ fn spawn_event_pump(
                     // written would otherwise cost four a second.
                     let listed = is_rewrite(&event.kind)
                         && path.file_name() != Some(std::ffi::OsStr::new(".gitignore"))
-                        && !path.is_dir()
+                        // FSEvents can report a removal as a rewrite.
+                        && path.is_file()
                         && session.with_tree(|tree| tree.id_for_path(path).is_some());
                     if listed {
                         continue;
@@ -201,7 +202,7 @@ fn spawn_watch_sync(session: Arc<Session>, debouncer: Arc<Mutex<Debouncer>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_read;
+    use super::*;
     use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RenameMode};
     use notify::EventKind;
 
@@ -224,5 +225,36 @@ mod tests {
         ] {
             assert!(!is_read(&kind), "{kind:?}");
         }
+    }
+
+    /// FSEvents merges what happened to a path into one event, and a file
+    /// created and removed in quick succession can come out as a rewrite.
+    #[test]
+    fn a_rewrite_of_a_file_that_is_gone_still_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gone.txt"), "x").unwrap();
+        let session = Session::new(dir.path(), crate::ScanOptions::default()).unwrap();
+        let gone = session.root().join("gone.txt");
+        let listed = || session.with_tree(|tree| tree.id_for_path(&gone).is_some());
+        assert!(listed());
+        std::fs::remove_file(&gone).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_event_pump(session.clone(), rx);
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(gone.clone());
+        tx.send(Ok(vec![notify_debouncer_full::DebouncedEvent::new(
+            event,
+            std::time::Instant::now(),
+        )]))
+        .unwrap();
+
+        for _ in 0..100 {
+            if !listed() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the removed file is still listed");
     }
 }
