@@ -6,11 +6,18 @@ import { fileURLToPath } from "node:url";
 
 const NOISE = /\.\.\. ok$|Compiling|Download|Running|^\s*$/;
 
+// An annotation holds 4 KB: what went wrong comes first, then the end.
+function short(told) {
+  const why = told.split("\n").filter((line) => /panicked at|never saw|^error|assertion/.test(line));
+  const text = [...why, told.replace(/[─│▄▀]{2,}/g, "…").slice(-2000)].join("\n");
+  return Buffer.from(text).subarray(0, 3900).toString();
+}
+
 export function report(name, problems) {
   if (!problems.length) return console.log(`ok   ${name}`);
   const told = problems.join("\n").split("\n").filter((line) => !NOISE.test(line)).join("\n");
   if (process.env.GITHUB_ACTIONS) {
-    console.log(`::error title=${name}::${told.slice(-4000).replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A")}`);
+    console.log(`::error title=${name}::${short(told).replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A")}`);
   }
   console.log(`FAIL ${name}\n${told.replace(/^/gm, "     ")}`);
   process.exitCode = 1;
