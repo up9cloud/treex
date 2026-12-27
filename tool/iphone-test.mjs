@@ -4,6 +4,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { report } from "./report.mjs";
 import { requirement, serve } from "./serve.mjs";
 
 const DRIVER = process.env.DRIVER ?? "http://127.0.0.1:4599";
@@ -32,7 +33,7 @@ function boot() {
 async function open(udid) {
   const phone = udid ? { "safari:deviceUDID": udid } : { "safari:deviceType": "iPhone" };
   const alwaysMatch = { browserName: "Safari", platformName: "iOS", "safari:useSimulator": true, ...phone };
-  for (let left = 5; ; left--) {
+  for (let left = 20; ; left--) {
     try {
       return `/session/${(await command("POST", "/session", { capabilities: { alwaysMatch } })).sessionId}`;
     } catch (e) {
@@ -80,6 +81,7 @@ async function plays(origin, udid) {
 
 const phone = process.env.DRIVER ? null : boot();
 const driver = process.env.DRIVER ? null : spawn("safaridriver", ["-p", new URL(DRIVER).port], { stdio: "inherit" });
+driver?.on("exit", (code) => code && report("safaridriver", [`it exited with ${code}`]));
 try {
   await serve(
     (dir) => fs.copyFileSync(CLIP, `${dir}/clip.mp4`),

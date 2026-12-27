@@ -86,6 +86,7 @@ jobs:
       # only a Mac has the iPhone simulator
       - if: runner.os == 'macOS'
         run: |
+          sudo safaridriver --enable
           cargo build --all-features
           node tool/iphone-test.mjs
 

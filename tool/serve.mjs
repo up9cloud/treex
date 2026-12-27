@@ -25,5 +25,5 @@ export async function serve(fill, use) {
 
 /** Runs the check of one requirement of docs/spec, which returns what is wrong. */
 export async function requirement(id, check) {
-  report(id, await check().catch((e) => [e.message.split("\n").slice(0, 4).join(" ")]));
+  report(id, await check().catch((e) => [`${e.message} ${e.cause ?? ""}`.split("\n").slice(0, 4).join(" ")]));
 }
