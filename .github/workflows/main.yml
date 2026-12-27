@@ -23,15 +23,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the secret scan reads every commit
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-features --all-targets
-      # a path Windows cannot represent fails at checkout, before any job has
-      # run and with nothing useful to point at
-      - run: node tool/check-filenames.mjs
+      - run: sudo apt-get install -y bat chafa tmux # their tests prove nothing without them
+      - run: tool/install-tools.sh
+      - run: node tool/gate.mjs
+
+  # Not in the commit hook: a new advisory fails code that did not change.
+  dependencies:
+    name: Vulnerabilities and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: tool/install-tools.sh
+      - run: .tools/cargo-deny check
+
+  semver:
+    name: The library API only breaks with a minor bump
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      # cargo lets every 0.0.x release break; this project does not
+      - run: |
+          case "$(grep -m1 '^version = ' Cargo.toml)" in
+          *'"0.0.'*) cargo semver-checks --release-type patch ;;
+          *) cargo semver-checks ;;
+          esac
 
   msrv:
     name: MSRV (1.88)
@@ -58,6 +84,12 @@ jobs:
       # not just the first; reading a job log needs admin rights this project
       # does not hand out, so the summary has to be in the failure itself
       - run: cargo test --all-features --no-fail-fast
+      # only a Mac has the iPhone simulator
+      - if: runner.os == 'macOS'
+        run: |
+          sudo safaridriver --enable
+          cargo build --all-features
+          node tool/iphone-test.mjs
 
   features:
     needs: [check]
@@ -88,6 +120,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --all-features
       - run: node tool/page-test.mjs
+      - run: npm install --no-save --no-audit --no-fund playwright@1.61.0 @axe-core/playwright@4.14.1
+      - run: npx playwright install --with-deps chromium webkit
+      - run: node tool/browser-test.mjs
 
   # The tag is the only thing that says which version this is, and it is easy to
   # push one that disagrees with Cargo.toml. Publishing cannot be undone, so the
@@ -107,7 +142,7 @@ jobs:
 
   build:
     if: github.ref_type == 'tag'
-    needs: [version, check, msrv, test, features, page]
+    needs: [version, check, dependencies, semver, msrv, test, features, page]
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     # a warning in a dependency must not be able to block a release
@@ -198,7 +233,7 @@ jobs:
 
   notify:
     if: ${{ !cancelled() }}
-    needs: [check, msrv, test, features, page, version, build, release, publish]
+    needs: [check, dependencies, semver, msrv, test, features, page, version, build, release, publish]
     runs-on: ubuntu-latest
     steps:
       - id: set_status

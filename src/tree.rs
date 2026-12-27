@@ -295,6 +295,7 @@ impl Tree {
 
     /// Records a change that alters what `rows()` produces.
     fn reshaped(&mut self) {
+        self.selected = self.nearest_row(self.selected);
         self.shape += 1;
         self.revision += 1;
     }
@@ -434,6 +435,19 @@ impl Tree {
         }
     }
 
+    /// `id`, or the topmost closed folder it is inside of.
+    fn nearest_row(&self, id: NodeId) -> NodeId {
+        let mut nearest = id;
+        let mut at = id;
+        while let Some(parent) = self.node(at).parent {
+            if !self.node(parent).expanded {
+                nearest = parent;
+            }
+            at = parent;
+        }
+        nearest
+    }
+
     /// Drops `viewing` if the file is no longer in the tree.
     fn prune_viewing(&mut self) {
         if let Some(path) = &self.viewing {
@@ -455,7 +469,7 @@ impl Tree {
             return;
         };
         let file = (!node.is_dir()).then(|| node.path.clone());
-        self.selected = id;
+        self.selected = self.nearest_row(id);
         self.revision += 1;
         if let Some(path) = file {
             self.view(Some(path));
@@ -472,7 +486,7 @@ impl Tree {
         let Some(path) = self.viewing.clone() else {
             return;
         };
-        if let Some(id) = self.id_for_path(&path) {
+        if let Some(id) = self.id_for_path(&path).map(|id| self.nearest_row(id)) {
             if self.selected != id {
                 self.selected = id;
                 self.revision += 1;
@@ -546,6 +560,11 @@ impl Tree {
                 self.free_subtree(old);
             }
         }
+        // Ids are recycled, so a cursor left on a freed one would turn up on
+        // some unrelated file later.
+        if self.get(self.selected).is_none() {
+            self.selected = id;
+        }
 
         let after: Vec<(Arc<Path>, Kind, bool)> = children
             .iter()
@@ -594,14 +613,6 @@ impl Tree {
             if self.slots[id].is_some() {
                 self.load_children(id);
             }
-        }
-        if self
-            .slots
-            .get(self.selected)
-            .and_then(|s| s.as_ref())
-            .is_none()
-        {
-            self.selected = self.root;
         }
         self.prune_viewing();
         self.reshaped();
@@ -685,15 +696,18 @@ impl Tree {
     /// Directories whose listing is on screen right now, and therefore the
     /// exact set worth watching for changes. A collapsed directory is not in
     /// here: nothing under it is drawn, and [`expand`](Self::expand) re-reads
-    /// it on the way open.
+    /// it on the way open. Unless the file on display is in it.
     pub fn live_dirs(&self) -> Vec<Arc<Path>> {
         // Walks the arena rather than `rows()`: the answer is a handful of
         // paths, and flattening would clone a name and a path for every visible
         // row to throw almost all of them away.
+        let reading = self.viewing.as_deref().and_then(Path::parent);
         self.slots
             .iter()
             .flatten()
-            .filter(|n| n.is_dir() && (n.expanded || n.parent.is_none()))
+            .filter(|n| {
+                n.is_dir() && (n.expanded || n.parent.is_none() || Some(&*n.path) == reading)
+            })
             .map(|n| n.path.clone())
             .collect()
     }
@@ -769,11 +783,36 @@ mod tests {
         (dir, tree, root)
     }
 
+    /// The fixture with `a` and `a/b` expanded, so every entry is a row.
+    fn open_fixture() -> (tempfile::TempDir, Tree, std::path::PathBuf) {
+        let (dir, mut tree, root) = fixture();
+        for name in ["a", "a/b"] {
+            let id = tree.id_for_path(&root.join(name)).unwrap();
+            tree.expand(id);
+        }
+        (dir, tree, root)
+    }
+
+    /// `None` where there is no git to ask.
+    fn repository(ignore: &str) -> Option<tempfile::TempDir> {
+        if !crate::git::available() {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
+        Some(dir)
+    }
+
     // Creating a symlink needs privileges or developer mode on Windows, so
     // this one is unix-only. The behaviour it pins is not.
     #[cfg(unix)]
     #[test]
-    fn a_root_reached_through_a_symlink_still_answers_by_its_own_paths() {
+    fn tree_linked_root() {
         // macOS puts temporary directories under /var, which is a symlink to
         // /private/var, so this is the condition every macOS run is in.
         let dir = tempfile::tempdir().unwrap();
@@ -838,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn root_starts_expanded_children_do_not() {
+    fn tree_start() {
         let (_d, tree, _root) = fixture();
         let rows = tree.rows();
         // root + a + top.txt
@@ -848,11 +887,22 @@ mod tests {
     }
 
     #[test]
-    fn dirs_sort_before_files() {
-        let (_d, tree, _root) = fixture();
-        let rows = tree.rows();
-        assert!(rows[1].is_dir());
-        assert!(!rows[2].is_dir());
+    fn tree_order() {
+        for row in crate::spec::table("tree.order") {
+            let dir = tempfile::tempdir().unwrap();
+            for name in row.get("on disk").split(' ') {
+                match name.strip_suffix('/') {
+                    Some(name) => std::fs::create_dir(dir.path().join(name)).unwrap(),
+                    None => std::fs::write(dir.path().join(name), "x").unwrap(),
+                }
+            }
+            let tree = Tree::new(dir.path(), ScanOptions::default()).unwrap();
+            let shown: Vec<String> = tree.rows()[1..]
+                .iter()
+                .map(|row| format!("{}{}", row.name, row.kind.suffix()))
+                .collect();
+            assert_eq!(shown.join(" "), row.get("=> shown"));
+        }
     }
 
     #[test]
@@ -870,12 +920,8 @@ mod tests {
     }
 
     #[test]
-    fn refresh_preserves_expansion_state() {
-        let (_dir, mut tree, root) = fixture();
-        let a = tree.id_for_path(&root.join("a")).unwrap();
-        tree.expand(a);
-        let b = tree.id_for_path(&root.join("a/b")).unwrap();
-        tree.expand(b);
+    fn tree_stays_open() {
+        let (_dir, mut tree, root) = open_fixture();
 
         std::fs::write(root.join("a/two.txt"), "x").unwrap();
         tree.refresh_path(&root.join("a/two.txt"));
@@ -887,12 +933,9 @@ mod tests {
     }
 
     #[test]
-    fn deleted_entries_disappear_and_free_their_subtree() {
-        let (_dir, mut tree, root) = fixture();
-        let a = tree.id_for_path(&root.join("a")).unwrap();
-        tree.expand(a);
+    fn tree_deleted() {
+        let (_dir, mut tree, root) = open_fixture();
         let b = tree.id_for_path(&root.join("a/b")).unwrap();
-        tree.expand(b);
 
         std::fs::remove_dir_all(root.join("a/b")).unwrap();
         tree.refresh_path(&root.join("a/b"));
@@ -903,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_outside_the_tree_do_not_bump_the_revision() {
+    fn tree_unseen() {
         let (_dir, mut tree, root) = fixture();
         // `a` exists but was never expanded, so nothing inside it is visible.
         std::fs::create_dir_all(root.join("a/b/deeper")).unwrap();
@@ -941,31 +984,28 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_directory_is_truncated_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        for i in 0..50 {
-            std::fs::write(dir.path().join(format!("f{i:03}")), "").unwrap();
+    fn tree_entry_limit() {
+        for row in crate::spec::table("tree.entry-limit") {
+            let entries: usize = row.number("entries");
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..entries {
+                std::fs::write(dir.path().join(format!("f{i:04}")), "").unwrap();
+            }
+            let mut opts = ScanOptions::default();
+            if row.get("limit") != "default" {
+                opts.max_entries = row.number("limit");
+            }
+            let rows = Tree::new(dir.path(), opts).unwrap().rows();
+            assert_eq!(rows.len() - 1, row.number::<usize>("=> shown"), "{entries}");
+            assert_eq!(rows[0].omitted, row.number::<usize>("=> counted as more"));
+            assert!(rows[1..].iter().all(|r| r.omitted == 0));
         }
-
-        let opts = ScanOptions {
-            max_entries: 10,
-            ..ScanOptions::default()
-        };
-        let tree = Tree::new(dir.path(), opts).unwrap();
-        let rows = tree.rows();
-
-        assert_eq!(rows.len(), 11, "root plus ten entries");
-        assert_eq!(rows[0].omitted, 40);
-        assert!(rows[1..].iter().all(|r| r.omitted == 0));
     }
 
     #[test]
     fn visible_index_agrees_with_the_flattened_rows() {
-        let (_d, mut tree, root) = fixture();
+        let (_d, mut tree, root) = open_fixture();
         let a = tree.id_for_path(&root.join("a")).unwrap();
-        tree.expand(a);
-        let b = tree.id_for_path(&root.join("a/b")).unwrap();
-        tree.expand(b);
 
         // The cheap walk must land exactly where building the rows would.
         let rows = tree.rows();
@@ -1000,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn reopening_a_collapsed_directory_picks_up_what_changed_meanwhile() {
+    fn tree_reopened() {
         let (_dir, mut tree, root) = fixture();
         let a = tree.id_for_path(&root.join("a")).unwrap();
         tree.expand(a);
@@ -1015,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_shows_files_and_a_directory_leaves_the_last_one_up() {
+    fn tree_cursor_shows() {
         let (_dir, mut tree, root) = fixture();
         let top = tree.id_for_path(&root.join("top.txt")).unwrap();
 
@@ -1054,23 +1094,19 @@ mod tests {
     }
 
     #[test]
-    fn the_scroll_line_belongs_to_the_file_and_starts_at_its_top() {
+    fn tree_scroll_line() {
         let (_dir, mut tree, root) = fixture();
         let top = Arc::from(root.join("top.txt"));
 
         // Nothing is open, so there is nothing to scroll.
         tree.scroll_view(12);
         assert_eq!(tree.view_line, 0);
-        let quiet = tree.revision;
-
         tree.view(Some(Arc::clone(&top)));
         let shape = tree.shape;
+        let opened = tree.revision;
         tree.scroll_view(12);
         assert_eq!(tree.view_line, 12);
-        assert!(
-            tree.revision > quiet,
-            "a scroll is a change every view sees"
-        );
+        assert_eq!(tree.revision, opened + 1, "every view is told, once");
         assert_eq!(
             tree.shape, shape,
             "but it is not a reshape: the rows are the same"
@@ -1113,18 +1149,11 @@ mod tests {
     /// undone below the directory it excluded, so nothing under an ignored
     /// directory is asked about at all.
     #[test]
-    fn what_git_ignores_is_dimmed_all_the_way_down() {
-        if !crate::git::available() {
+    fn tree_dimmed() {
+        let Some(dir) = repository("build/\n") else {
             return;
-        }
-        let dir = tempfile::tempdir().unwrap();
+        };
         let at = dir.path();
-        std::process::Command::new("git")
-            .args(["init", "-q", "."])
-            .current_dir(at)
-            .status()
-            .unwrap();
-        std::fs::write(at.join(".gitignore"), "build/\n").unwrap();
         std::fs::create_dir_all(at.join("build/deep")).unwrap();
         std::fs::write(at.join("build/deep/thing.txt"), "x").unwrap();
         std::fs::write(at.join("kept.txt"), "x").unwrap();
@@ -1156,18 +1185,11 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_rule_file_redraws_the_subtree_it_governs() {
-        if !crate::git::available() {
+    fn tree_rules_changed() {
+        let Some(dir) = repository("") else {
             return;
-        }
-        let dir = tempfile::tempdir().unwrap();
+        };
         let at = dir.path();
-        std::process::Command::new("git")
-            .args(["init", "-q", "."])
-            .current_dir(at)
-            .status()
-            .unwrap();
-        std::fs::write(at.join(".gitignore"), "").unwrap();
         std::fs::write(at.join("notes.log"), "x").unwrap();
 
         let mut tree = Tree::new(at, ScanOptions::default()).unwrap();
@@ -1189,18 +1211,11 @@ mod tests {
     }
 
     #[test]
-    fn dimming_can_be_switched_off() {
-        if !crate::git::available() {
+    fn tree_not_dimmed() {
+        let Some(dir) = repository("*.log\n") else {
             return;
-        }
-        let dir = tempfile::tempdir().unwrap();
+        };
         let at = dir.path();
-        std::process::Command::new("git")
-            .args(["init", "-q", "."])
-            .current_dir(at)
-            .status()
-            .unwrap();
-        std::fs::write(at.join(".gitignore"), "*.log\n").unwrap();
         std::fs::write(at.join("notes.log"), "x").unwrap();
 
         let opts = ScanOptions {
@@ -1215,7 +1230,35 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_file_stops_being_the_one_on_screen() {
+    fn tree_cursor_loses_row() {
+        for row in crate::spec::table("tree.cursor-loses-row") {
+            let (_dir, mut tree, root) = open_fixture();
+            let at = |tree: &Tree, name: &str| tree.id_for_path(&root.join(name)).unwrap();
+            tree.select(at(&tree, row.get("cursor on")));
+            match row.get("then").split_once(' ').unwrap() {
+                ("close", "everything") => tree.collapse_all(),
+                ("close", name) => tree.collapse(at(&tree, name)),
+                ("delete", name) => {
+                    let path = root.join(name);
+                    match path.is_dir() {
+                        true => std::fs::remove_dir_all(&path).unwrap(),
+                        false => std::fs::remove_file(&path).unwrap(),
+                    }
+                    tree.refresh_path(&path);
+                }
+                (what, _) => panic!("{what}"),
+            }
+            let cursor = tree.node(tree.selected).path.strip_prefix(&root).unwrap();
+            let cursor = match cursor.to_str().unwrap() {
+                "" => "the root",
+                path => path,
+            };
+            assert_eq!(cursor, row.get("=> cursor on"), "{}", row.get("then"));
+        }
+    }
+
+    #[test]
+    fn tree_deleted_shown() {
         let (_dir, mut tree, root) = fixture();
         let path = root.join("top.txt");
         tree.view(Some(Arc::from(path.clone())));
@@ -1228,11 +1271,7 @@ mod tests {
 
     #[test]
     fn reveal_expands_ancestors() {
-        let (_d, mut tree, root) = fixture();
-        let a = tree.id_for_path(&root.join("a")).unwrap();
-        tree.expand(a);
-        let b = tree.id_for_path(&root.join("a/b")).unwrap();
-        tree.expand(b);
+        let (_d, mut tree, root) = open_fixture();
         let deep = tree.id_for_path(&root.join("a/b/deep.txt")).unwrap();
         tree.collapse_all();
         tree.reveal(deep);

@@ -108,6 +108,7 @@ pub struct Snapshot {
     /// Index into `rows`, absent when the selection is currently hidden.
     pub selected: Option<usize>,
     /// Index into `rows` of the file being read, which need not be `selected`.
+    /// Absent while its folder is closed; [`Tree::viewing`] still names it.
     pub viewing: Option<usize>,
     /// Whether dotfiles are currently listed, so a view can show its toggle.
     pub show_hidden: bool,
@@ -115,6 +116,18 @@ pub struct Snapshot {
     pub view_line: usize,
     /// Changes when the file being read was written; time to read it again.
     pub edited: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct OpenFile {
+    #[serde(serialize_with = "as_path")]
+    pub path: Arc<Path>,
+    pub name: String,
+    pub ignored: bool,
+}
+
+fn as_path<S: serde::Serializer>(path: &Arc<Path>, to: S) -> Result<S::Ok, S::Error> {
+    path.as_ref().serialize(to)
 }
 
 pub struct Session {
@@ -154,6 +167,18 @@ impl Session {
         let id = tree.id_for_path(path)?;
         let node = tree.get(id)?;
         (!node.is_dir()).then(|| node.path.clone())
+    }
+
+    /// The file on display, which is in no row while its folder is closed.
+    pub(crate) fn open_file(&self) -> Option<OpenFile> {
+        let tree = self.tree.lock().unwrap();
+        let path = tree.viewing.clone()?;
+        let node = tree.get(tree.id_for_path(&path)?)?;
+        Some(OpenFile {
+            name: node.name.clone(),
+            ignored: node.ignored,
+            path,
+        })
     }
 
     /// Everything a view needs when the tree itself has not changed.
@@ -296,6 +321,108 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// Random commands on a small tree whose files come and go, with the
+    /// snapshot from before and after each one.
+    fn wander(check: impl Fn(&Session, &Snapshot, &Snapshot)) {
+        crate::spec::random(40, |random| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+            for name in ["a/b/deep.txt", "a/one.txt", ".env", "top.txt"] {
+                std::fs::write(dir.path().join(name), "x").unwrap();
+            }
+            let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
+            let root = session.root();
+            let names = [
+                "",
+                "a",
+                "a/b",
+                "a/b/deep.txt",
+                "a/one.txt",
+                ".env",
+                "top.txt",
+                "no",
+            ];
+            for _ in 0..60 {
+                let path = root.join(random.pick(&names));
+                if random.up_to(5) == 0 && path.extension().is_some() {
+                    match path.exists() {
+                        true => std::fs::remove_file(&path).unwrap(),
+                        false => std::fs::write(&path, "x").unwrap(),
+                    }
+                }
+                let before = session.snapshot();
+                session.apply(match random.up_to(13) {
+                    0 => Command::Toggle { path },
+                    1 => Command::Expand { path },
+                    2 => Command::Collapse { path },
+                    3 => Command::Select { path },
+                    4 => Command::View {
+                        path: random.coin().then_some(path),
+                    },
+                    5 => Command::SelectRow {
+                        row: random.up_to(9),
+                    },
+                    6 => Command::ScrollView {
+                        line: random.up_to(9),
+                    },
+                    7 => Command::MoveSelection {
+                        delta: random.up_to(8) as i64 - 4,
+                    },
+                    8 => Command::ExpandDepth {
+                        depth: random.up_to(3),
+                    },
+                    9 => Command::CollapseAll,
+                    10 => Command::SetHidden {
+                        show: random.coin(),
+                    },
+                    11 => Command::Refresh,
+                    12 => Command::RefreshPath { path },
+                    _ => Command::RefreshSubtree { path },
+                });
+                check(&session, &before, &session.snapshot());
+            }
+        });
+    }
+
+    #[test]
+    fn tree_cursor_on_a_row() {
+        wander(|_, _, after| {
+            let cursor = after.selected.expect("the cursor is on no row");
+            assert!(cursor < after.rows.len());
+        });
+    }
+
+    #[test]
+    fn tree_only_files_shown() {
+        wander(|session, _, after| {
+            let shown = session.with_tree(|tree| {
+                let path = tree.viewing.clone()?;
+                let id = tree.id_for_path(&path).expect("shown, but gone");
+                assert!(!tree.node(id).is_dir());
+                Some(path)
+            });
+            let row = after.viewing.map(|i| after.rows[i].path.clone());
+            assert!(row.is_none() || row == shown);
+        });
+    }
+
+    #[test]
+    fn tree_shape() {
+        let drawn = |snapshot: &Snapshot| -> Vec<_> {
+            let rows = snapshot.rows.iter();
+            rows.map(|r| (r.path.clone(), r.kind, r.expanded, r.ignored, r.omitted))
+                .collect()
+        };
+        wander(|_, before, after| {
+            if drawn(before) != drawn(after) {
+                assert_ne!(
+                    before.shape, after.shape,
+                    "browsers would keep the old rows"
+                );
+            }
+        });
+    }
+
     #[test]
     fn views_observe_each_others_commands() {
         let dir = tempfile::tempdir().unwrap();
@@ -314,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_no_op_command_does_not_notify() {
+    fn tree_no_news() {
         let dir = tempfile::tempdir().unwrap();
         let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
         let mut rx = session.subscribe();

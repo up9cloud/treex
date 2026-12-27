@@ -19,7 +19,7 @@
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --guide: #2a313c;
-      --sel: #163356; --read: #2d1f47; --dir: #4493f8; --link: #39c5cf; --bar: #151b23; --border: #2a313c;
+      --sel: #122b49; --read: #2d1f47; --dir: #4493f8; --link: #39c5cf; --bar: #151b23; --border: #2a313c;
       --ok: #3fb950; --off: #f85149; --warn: #d29922;
     }
   }
@@ -185,7 +185,7 @@
 </div>
 
 <div id="panes">
-<main id="tree"><div id="spacer"></div></main>
+<main id="tree" tabindex="0"><div id="spacer"></div></main>
 
 <div id="viewer" hidden>
   <div class="nav">
@@ -197,7 +197,7 @@
     <button id="vwrap">wrap</button>
     <span class="fs"><button id="vfsdown">−</button><span id="vfsnow"></span><button id="vfsup">+</button></span>
   </div>
-  <div id="vbody"><div class="code"><pre id="gutter"></pre><pre id="text"></pre></div></div>
+  <div id="vbody" tabindex="0"><div class="code"><pre id="gutter"></pre><pre id="text"></pre></div></div>
 </div>
 </div>
 
@@ -230,7 +230,7 @@
   let rootPath = "";
   // Kept alongside the rendered rows so a cursor move can touch two elements
   // instead of rebuilding thousands.
-  let rows = [], rowEls = {}, selIdx = null, viewIdx = null;
+  let rows = [], rowEls = {}, selIdx = null, viewIdx = null, away = null;
 
   const store = {
     get: (k, fallback) => { try { return localStorage.getItem(k) ?? fallback; } catch { return fallback; } },
@@ -349,7 +349,7 @@
       const text = typeof e.data === "string" ? e.data : await inflate(e.data);
       const msg = JSON.parse(text);
       if (msg.type === "snapshot") render(msg);
-      else if (msg.type === "cursor") moveCursor(msg.selected, msg.viewing, msg.viewLine, msg.edited);
+      else if (msg.type === "cursor") moveCursor(msg);
     };
   }
 
@@ -922,7 +922,8 @@
   /// Follows whatever the session says is open, wherever it was opened from:
   /// this tab, another tab, or Enter in the terminal.
   function syncViewer(edited) {
-    const open = viewIdx === null || viewIdx === undefined ? null : rows[viewIdx];
+    // `away`: open, but its folder is closed, so it has no row.
+    const open = viewIdx === null ? away : rows[viewIdx];
     const path = open ? open.path : null;
     const again = path !== null && path === shownPath;
     if (path === shownPath && (!again || edited === shownEdit)) return;
@@ -952,19 +953,20 @@
     }
   }
 
-  function moveCursor(selected, viewing, viewLine, edited) {
+  function moveCursor(msg) {
     for (const [i, cls] of [[selIdx, "sel"], [viewIdx, "viewing"]]) {
       if (rowEls[i]) rowEls[i].classList.remove(cls);
     }
-    selIdx = selected ?? null;
-    viewIdx = viewing ?? null;
+    selIdx = msg.selected ?? null;
+    viewIdx = msg.viewing ?? null;
+    away = msg.away ?? null;
     // The terminal follows its own cursor; the browser should follow it too.
     reveal(selIdx);
     paint(false);
     if (rowEls[selIdx]) rowEls[selIdx].classList.add("sel");
     if (rowEls[viewIdx]) rowEls[viewIdx].classList.add("viewing");
-    syncViewer(edited);
-    seeLine(viewLine);
+    syncViewer(msg.edited);
+    seeLine(msg.viewLine);
   }
 
   function render(snap) {
@@ -987,6 +989,7 @@
     rows = decode(snap.rows, snap.root);
     selIdx = snap.selected ?? null;
     viewIdx = snap.viewing ?? null;
+    away = snap.away ?? null;
 
     measureRowHeight();
     spacer.style.height = `${rows.length * rowHeight}px`;

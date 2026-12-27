@@ -375,14 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn text_that_is_not_the_file_is_refused() {
-        // A bat that expanded tabs, which would put every later run on the
-        // wrong characters.
-        assert_eq!(parse(b"\x1b[31m    x\x1b[0m", "\tx"), None);
-        // Truncated output is not a coloring of the whole file either.
-        assert_eq!(parse(b"\x1b[31mab\x1b[0m", "abc"), None);
-        // Nor is output with something extra on the end.
-        assert_eq!(parse(b"\x1b[31mabc\x1b[0m\n", "abc"), None);
+    fn files_color_mismatch() {
+        for row in crate::spec::table("files.color-mismatch") {
+            let colored = parse(&row.bytes("bat prints"), &row.text("file")).is_some();
+            assert_eq!(colored, row.yes("=> colors"), "{}", row.get("bat prints"));
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use ratatui::Terminal;
 
 use crate::highlight::Run;
 use crate::preview::{Preview, PreviewOptions};
-use crate::state::{Command, Session};
+use crate::state::{Command, Session, Snapshot};
 use hit::Hit;
 use render::{Theme, View};
 use viewer::Viewer;
@@ -117,327 +117,27 @@ async fn event_loop(
     session: Arc<Session>,
     opts: &TuiOptions,
 ) -> anyhow::Result<()> {
-    let theme = Theme::default();
     let mut events = EventStream::new();
     let mut changed = session.subscribe();
-    let mut offset: usize = 0;
-    // What the offset was last pulled to. The cursor is brought into view when
-    // it *moves*, not on every frame — otherwise the wheel scrolls the tree
-    // and the next draw yanks it straight back to the cursor.
-    let mut revealed: Option<usize> = None;
-    let mut viewer: Option<Viewer> = None;
-    let mut focus = Focus::Tree;
-    // Where the divider was dragged to, and — while a drag is under way — how
-    // far the grab was from the edge, so the panes do not jump on the press.
-    let mut split: Option<u16> = None;
-    let mut grab: Option<u16> = None;
-    // Where a drag across a picture last was, while one is under way.
-    let mut pan: Option<(u16, u16)> = None;
-    let mut drawn = std::time::Instant::now();
-    let mut display = Display::new(opts.mouse);
     // Reading a file is blocking, so the pane is filled by a message rather
     // than by the draw: the loop keeps redrawing while the read is in flight.
     let (reads, mut read) = tokio::sync::mpsc::channel::<Read>(4);
     let (drawings, mut drawing) = tokio::sync::mpsc::channel::<Drawing>(4);
+    let mut app = App::new(session, opts, reads, drawings);
 
     loop {
-        let snapshot = session.snapshot();
-
-        // `viewing` lives in the session, so the browser opening a file opens
-        // it here too. Only a change of path or an edit starts a read — or
-        // moves the focus, so that a deliberate Tab back to the tree survives
-        // a redraw.
-        let open = snapshot
-            .viewing
-            .and_then(|i| snapshot.rows.get(i))
-            .map(|row| row.path.clone());
-        match (&open, &mut viewer) {
-            (Some(path), Some(showing)) if showing.path == *path => {
-                // The old contents stay up until the new ones arrive.
-                if showing.edited != snapshot.edited {
-                    showing.edited = snapshot.edited;
-                    spawn_read(path.clone(), snapshot.edited, opts, reads.clone());
-                }
-            }
-            (Some(path), _) if opts.preview.is_some() => {
-                viewer = Some(Viewer::loading(path.clone(), snapshot.edited));
-                spawn_read(path.clone(), snapshot.edited, opts, reads.clone());
-            }
-            (None, Some(_)) => {
-                viewer = None;
-                focus = Focus::Tree;
-            }
-            _ => {}
-        }
-
+        let snapshot = app.session.snapshot();
+        app.follow(&snapshot);
         let size = terminal.size()?;
-        let panes = render::panes(
-            Rect::new(0, 0, size.width, size.height),
-            viewer.is_some(),
-            split,
-            display.folded,
-            focus == Focus::Viewer,
-        );
-        let single = !render::fits_both(size.width);
-        let rows = panes.tree.map(render::inner).unwrap_or_default();
-        let file = panes.viewer.map(render::inner).unwrap_or_default();
-        let divider = panes.divider();
-        let fold = panes
-            .viewer
-            .map(|area| viewer::fold_zone(area, panes.tree.is_some()))
-            .unwrap_or_default();
-        let picture_view = panes
-            .viewer
-            .map(|area| viewer::body(area, panes.tree.is_some()))
-            .unwrap_or_default();
-        let zoom = panes
-            .viewer
-            .zip(viewer.as_ref())
-            .and_then(|(area, showing)| viewer::zoom_zones(area, panes.tree.is_some(), showing));
-        let scrollers = panes
-            .viewer
-            .zip(viewer.as_ref())
-            .and_then(|(area, showing)| viewer::scroll_zones(area, panes.tree.is_some(), showing));
-        let tree_width = panes.tree.map(|pane| pane.width).unwrap_or_default();
-        let page = file.height as usize;
-        // Off screen, either pane has no size to be measured against: the tree
-        // would come back scrolled, and a file wrapped to nothing.
-        if panes.tree.is_some() {
-            let moved = snapshot.selected != revealed;
-            revealed = snapshot.selected;
-            offset = clamp_offset(
-                offset,
-                snapshot.selected.filter(|_| moved),
-                rows.height as usize,
-                snapshot.rows.len(),
-            );
-        }
-
-        if let (Some(showing), Some(_)) = (&mut viewer, panes.viewer) {
-            let width = viewer::text_width(showing, picture_view.width, display.numbers);
-            showing.wrap_to(display.wrap.then_some(width), display.marks, &theme);
-            showing.scroll_to(snapshot.view_line, page);
-            if let Some(fit) = showing.refit(picture_view) {
-                spawn_drawing(showing.path.clone(), fit, drawings.clone());
-            }
-        }
-
-        let (status, mode_zones) = status_line(
-            opts,
-            &theme,
-            viewer.as_ref(),
-            focus,
-            &display,
-            snapshot.show_hidden,
-            &panes,
-        );
-        // A frame of a zoomed picture is tens of kilobytes of color, and a drag
-        // is dozens of events a second: drawing each one buries the next click
-        // behind megabytes the terminal has yet to show. Input that is already
-        // waiting is handled first, and only the last state of it drawn.
-        //
-        // `poll` rather than polling the stream early: `EventStream` keeps the
-        // first waker it is polled with, and a throwaway one loses the wakeup.
-        // It only looks, and says no while the stream's own thread is waiting.
-        let behind = drawn.elapsed() < FRAME_DEBT
-            && crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false);
-        if !behind {
-            drawn = std::time::Instant::now();
-            terminal.draw(|frame| {
-                render::draw(
-                    frame,
-                    &View {
-                        snapshot: &snapshot,
-                        offset,
-                        theme: &theme,
-                        status: status.clone(),
-                        viewer: viewer.as_ref(),
-                        split,
-                        folded: display.folded,
-                        numbers: display.numbers,
-                        marks: display.marks,
-                        wrap: display.wrap,
-                        reading: focus == Focus::Viewer,
-                    },
-                );
-            })?;
-        }
+        let layout = app.arrange(Rect::new(0, 0, size.width, size.height), &snapshot);
+        app.draw(terminal, &snapshot, &layout)?;
 
         tokio::select! {
             event = events.next() => {
-                let action = match event {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        handle_key(key, &snapshot, focus, viewer.is_some())
-                    }
-                    Some(Ok(Event::Mouse(mouse))) => {
-                        // Which pane the pointer is over decides where the
-                        // keyboard goes next, the way clicking a pane does
-                        // everywhere else.
-                        if let MouseEventKind::Down(_) = mouse.kind {
-                            if let Some(pane) = pane_at(rows, file, mouse.column, mouse.row) {
-                                focus = pane;
-                            }
-                            let on_picture = viewer.as_mut().and_then(Viewer::picture_mut).is_some()
-                                && picture_view.contains(Position::new(mouse.column, mouse.row));
-                            if on_picture {
-                                pan = Some((mouse.column, mouse.row));
-                            }
-                        }
-                        let held = if grab.is_some() {
-                            Held::Divider
-                        } else if pan.is_some() {
-                            Held::Picture
-                        } else {
-                            Held::Nothing
-                        };
-                        handle_mouse(
-                            mouse,
-                            &snapshot,
-                            Panes {
-                                rows,
-                                file,
-                                modes: mode_zones,
-                                divider,
-                                fold,
-                                zoom,
-                                scrollers,
-                                single,
-                            },
-                            offset,
-                            opts,
-                            held,
-                        )
-                    }
-                    Some(Ok(_)) => Action::Nothing,
-                    Some(Err(err)) => return Err(err.into()),
-                    None => return Ok(()),
-                };
-
-                match action {
+                let Some(event) = event else { return Ok(()) };
+                match app.interpret(event?, &snapshot, &layout) {
                     Action::Quit => return Ok(()),
-                    Action::Nothing => {}
-                    Action::Scroll(by) => {
-                        let max = snapshot.rows.len().saturating_sub(1) as i64;
-                        offset = (offset as i64 + by as i64).clamp(0, max) as usize;
-                    }
-                    Action::ScrollFile(motion) => {
-                        // A picture scrolls on its own: its rows are not the
-                        // lines the browser shares a position in.
-                        if let Some(picture) = viewer.as_mut().and_then(Viewer::picture_mut) {
-                            let (top, rows) = picture.rows(picture_view);
-                            let to = motion.applied_to(top, rows, picture_view.height as usize);
-                            picture.pan(0, to as i64 - top as i64, picture_view);
-                            use_file(&session, viewer.as_ref());
-                        } else if let Some(showing) = &mut viewer {
-                            // Wrapped, it moves by screen rows and tells the
-                            // session only when that crosses into another line.
-                            let line = match showing.wrapped() {
-                                Some((at, total)) => {
-                                    showing.scroll_rows(motion.applied_to(at, total, page))
-                                }
-                                None => motion.to_share(showing.offset, showing.line_count(), page),
-                            };
-                            if let Some(line) = line {
-                                session.apply(Command::ScrollView { line });
-                            }
-                        }
-                    }
-                    Action::Focus(pane) => {
-                        focus = pane;
-                        if pane == Focus::Viewer {
-                            use_file(&session, viewer.as_ref());
-                        }
-                    }
-                    Action::GrabDivider(column) => grab = Some(tree_width.saturating_sub(column)),
-                    Action::Split(column) => {
-                        // Clamped as it is stored rather than only as it is
-                        // drawn: a width kept past the limit would have to be
-                        // dragged back through the slack before anything moved.
-                        let wanted = column.saturating_add(grab.unwrap_or(0));
-                        split = Some(wanted.clamp(
-                            render::TREE_MIN_WIDTH,
-                            size.width.saturating_sub(render::VIEWER_MIN_WIDTH),
-                        ));
-                    }
-                    Action::Release => {
-                        grab = None;
-                        pan = None;
-                    }
-                    // The key works from the tree too, where a single pane
-                    // leaves the picture no size to zoom in.
-                    Action::Zoom(_) if panes.viewer.is_none() => {}
-                    Action::Zoom(step) => {
-                        if let Some(picture) = viewer.as_mut().and_then(Viewer::picture_mut) {
-                            picture.zoom(step, picture_view);
-                        }
-                    }
-                    Action::Pan(right, down) => {
-                        if let Some(picture) = viewer.as_mut().and_then(Viewer::picture_mut) {
-                            picture.pan(right, down, picture_view);
-                        }
-                    }
-                    // Dragging moves the picture with the pointer, so the
-                    // view goes the other way.
-                    Action::PanTo(column, row) => {
-                        if let (Some(picture), Some((from_column, from_row))) =
-                            (viewer.as_mut().and_then(Viewer::picture_mut), pan)
-                        {
-                            picture.pan(
-                                from_column as i64 - column as i64,
-                                from_row as i64 - row as i64,
-                                picture_view,
-                            );
-                            pan = Some((column, row));
-                        }
-                    }
-                    // With one pane there is nothing to fold beside it: the
-                    // same control goes to the other one.
-                    Action::Fold if single => {
-                        focus = match focus {
-                            Focus::Tree => Focus::Viewer,
-                            Focus::Viewer => Focus::Tree,
-                        };
-                        if focus == Focus::Viewer {
-                            use_file(&session, viewer.as_ref());
-                        }
-                    }
-                    Action::Fold => {
-                        display.folded = !display.folded;
-                        // Nothing to move the keyboard to while it is away.
-                        if display.folded {
-                            focus = Focus::Viewer;
-                            use_file(&session, viewer.as_ref());
-                        }
-                    }
-                    Action::LineNumbers => display.numbers = !display.numbers,
-                    Action::Marks => display.marks = !display.marks,
-                    Action::Wrap => display.wrap = !display.wrap,
-                    Action::Mouse => display.set_mouse(!display.mouse)?,
-                    // One key for the whole arrangement, since wanting to copy
-                    // something is one thought rather than three.
-                    Action::Copy => {
-                        if display.copy_mode()? {
-                            focus = Focus::Viewer;
-                            use_file(&session, viewer.as_ref());
-                        }
-                    }
-                    // Reading a directory is blocking and unbounded — a hung
-                    // network mount can hold it for a minute — so it must not
-                    // run on a runtime worker.
-                    Action::Run(cmd) if cmd.may_block() => {
-                        let session = session.clone();
-                        let _ = tokio::task::spawn_blocking(move || session.apply(cmd)).await;
-                    }
-                    Action::Run(cmd) => {
-                        // Enter and `→` are a deliberate "open this", so the
-                        // keyboard goes with it. The cursor merely landing on
-                        // a file shows it without taking the keyboard away.
-                        let deliberate = matches!(cmd, Command::View { path: Some(_) });
-                        session.apply(cmd);
-                        if deliberate {
-                            focus = Focus::Viewer;
-                        }
-                    }
+                    action => app.perform(action, &snapshot, &layout).await?,
                 }
             }
             // A revision bump from the browser or the file watcher; redraw.
@@ -446,21 +146,422 @@ async fn event_loop(
                     return Ok(());
                 }
             }
-            // A file came back. A slow read of something the cursor has since
-            // left is dropped on the floor rather than drawn.
-            Some(done) = read.recv() => {
-                if let Some(showing) = &mut viewer {
-                    if showing.path == done.path && showing.edited == done.edited {
-                        showing.fill(done.preview, done.runs);
-                    }
+            Some(done) = read.recv() => app.finish_read(done),
+            Some(done) = drawing.recv() => app.finish_drawing(done),
+        }
+    }
+}
+
+/// What the terminal view keeps from one frame to the next.
+struct App<'a> {
+    session: Arc<Session>,
+    opts: &'a TuiOptions,
+    theme: Theme,
+    offset: usize,
+    /// What the offset was last pulled to. The cursor is brought into view when
+    /// it *moves*, not on every frame — otherwise the wheel scrolls the tree
+    /// and the next draw yanks it straight back to the cursor.
+    revealed: Option<usize>,
+    viewer: Option<Viewer>,
+    /// Whether git ignores the open file.
+    ignored: bool,
+    focus: Focus,
+    /// Where the divider was dragged to, and — while a drag is under way — how
+    /// far the grab was from the edge, so the panes do not jump on the press.
+    split: Option<u16>,
+    grab: Option<u16>,
+    /// Where a drag across a picture last was, while one is under way.
+    pan: Option<(u16, u16)>,
+    drawn: std::time::Instant,
+    display: Display,
+    reads: tokio::sync::mpsc::Sender<Read>,
+    drawings: tokio::sync::mpsc::Sender<Drawing>,
+}
+
+/// Where one frame puts everything.
+struct Layout {
+    area: Rect,
+    panes: render::Panes,
+    targets: Panes,
+    picture: Rect,
+    status: ratatui::text::Line<'static>,
+}
+
+impl<'a> App<'a> {
+    fn new(
+        session: Arc<Session>,
+        opts: &'a TuiOptions,
+        reads: tokio::sync::mpsc::Sender<Read>,
+        drawings: tokio::sync::mpsc::Sender<Drawing>,
+    ) -> Self {
+        Self {
+            session,
+            opts,
+            theme: Theme::default(),
+            offset: 0,
+            revealed: None,
+            viewer: None,
+            ignored: false,
+            focus: Focus::Tree,
+            split: None,
+            grab: None,
+            pan: None,
+            drawn: std::time::Instant::now(),
+            display: Display::new(opts.mouse),
+            reads,
+            drawings,
+        }
+    }
+
+    /// `viewing` lives in the session, so the browser opening a file opens it
+    /// here too. Only a change of path or an edit starts a read — or moves the
+    /// focus, so that a deliberate Tab back to the tree survives a redraw.
+    fn follow(&mut self, snapshot: &Snapshot) {
+        let open = self.session.open_file();
+        self.ignored = open.as_ref().is_some_and(|file| file.ignored);
+        match (open.map(|file| file.path), &mut self.viewer) {
+            (Some(path), Some(showing)) if showing.path == path => {
+                // The old contents stay up until the new ones arrive.
+                if showing.edited != snapshot.edited {
+                    showing.edited = snapshot.edited;
+                    spawn_read(path, snapshot.edited, self.opts, self.reads.clone());
                 }
             }
-            Some(done) = drawing.recv() => {
-                if let Some(showing) = &mut viewer {
-                    if showing.path == done.path {
-                        showing.show(done.fit, done.pixels, done.drawn);
-                    }
+            (Some(path), _) if self.opts.preview.is_some() => {
+                self.viewer = Some(Viewer::loading(path.clone(), snapshot.edited));
+                spawn_read(path, snapshot.edited, self.opts, self.reads.clone());
+            }
+            (None, Some(_)) => {
+                self.viewer = None;
+                self.focus = Focus::Tree;
+            }
+            _ => {}
+        }
+    }
+
+    fn arrange(&mut self, area: Rect, snapshot: &Snapshot) -> Layout {
+        let panes = render::panes(
+            area,
+            self.viewer.is_some(),
+            self.split,
+            self.display.folded,
+            self.focus == Focus::Viewer,
+        );
+        let beside = panes.tree.is_some();
+        let shown = panes.viewer.zip(self.viewer.as_ref());
+        let mut targets = Panes {
+            rows: panes.tree.map(render::inner).unwrap_or_default(),
+            file: panes.viewer.map(render::inner).unwrap_or_default(),
+            modes: ModeZones::default(),
+            divider: panes.divider(),
+            fold: panes
+                .viewer
+                .map(|area| viewer::fold_zone(area, beside))
+                .unwrap_or_default(),
+            zoom: shown.and_then(|(area, file)| viewer::zoom_zones(area, beside, file)),
+            scrollers: shown.and_then(|(area, file)| viewer::scroll_zones(area, beside, file)),
+            single: !render::fits_both(area.width),
+        };
+        let picture = panes
+            .viewer
+            .map(|area| viewer::body(area, beside))
+            .unwrap_or_default();
+
+        // Off screen, either pane has no size to be measured against: the tree
+        // would come back scrolled, and a file wrapped to nothing.
+        if beside {
+            let moved = snapshot.selected != self.revealed;
+            self.revealed = snapshot.selected;
+            self.offset = clamp_offset(
+                self.offset,
+                snapshot.selected.filter(|_| moved),
+                targets.rows.height as usize,
+                snapshot.rows.len(),
+            );
+        }
+        if let (Some(showing), Some(_)) = (&mut self.viewer, panes.viewer) {
+            let width = viewer::text_width(showing, picture.width, self.display.numbers);
+            showing.wrap_to(
+                self.display.wrap.then_some(width),
+                self.display.marks,
+                &self.theme,
+            );
+            showing.scroll_to(snapshot.view_line, targets.file.height as usize);
+            if let Some(fit) = showing.refit(picture) {
+                spawn_drawing(showing.path.clone(), fit, self.drawings.clone());
+            }
+        }
+
+        let (status, modes) = status_line(
+            self.opts,
+            &self.theme,
+            self.viewer.as_ref(),
+            self.focus,
+            &self.display,
+            snapshot.show_hidden,
+            &panes,
+        );
+        targets.modes = modes;
+        Layout {
+            area,
+            panes,
+            targets,
+            picture,
+            status,
+        }
+    }
+
+    /// A frame of a zoomed picture is tens of kilobytes of color, and a drag is
+    /// dozens of events a second: drawing each one buries the next click behind
+    /// megabytes the terminal has yet to show. Input that is already waiting is
+    /// handled first, and only the last state of it drawn.
+    ///
+    /// `poll` rather than polling the stream early: `EventStream` keeps the
+    /// first waker it is polled with, and a throwaway one loses the wakeup. It
+    /// only looks, and says no while the stream's own thread is waiting.
+    fn draw(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        snapshot: &Snapshot,
+        layout: &Layout,
+    ) -> io::Result<()> {
+        let behind = self.drawn.elapsed() < FRAME_DEBT
+            && crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false);
+        if behind {
+            return Ok(());
+        }
+        self.drawn = std::time::Instant::now();
+        let view = View {
+            snapshot,
+            offset: self.offset,
+            theme: &self.theme,
+            status: layout.status.clone(),
+            viewer: self.viewer.as_ref(),
+            ignored: self.ignored,
+            split: self.split,
+            folded: self.display.folded,
+            numbers: self.display.numbers,
+            marks: self.display.marks,
+            wrap: self.display.wrap,
+            reading: self.focus == Focus::Viewer,
+        };
+        terminal.draw(|frame| render::draw(frame, &view))?;
+        Ok(())
+    }
+
+    fn interpret(&mut self, event: Event, snapshot: &Snapshot, layout: &Layout) -> Action {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                handle_key(key, snapshot, self.focus, self.viewer.is_some())
+            }
+            Event::Mouse(mouse) => {
+                if let MouseEventKind::Down(_) = mouse.kind {
+                    self.press(mouse, layout);
                 }
+                let held = if self.grab.is_some() {
+                    Held::Divider
+                } else if self.pan.is_some() {
+                    Held::Picture
+                } else {
+                    Held::Nothing
+                };
+                handle_mouse(
+                    mouse,
+                    snapshot,
+                    layout.targets,
+                    self.offset,
+                    self.opts,
+                    held,
+                )
+            }
+            _ => Action::Nothing,
+        }
+    }
+
+    /// Which pane the pointer is over decides where the keyboard goes next, the
+    /// way clicking a pane does everywhere else.
+    fn press(&mut self, mouse: MouseEvent, layout: &Layout) {
+        let Panes { rows, file, .. } = layout.targets;
+        if let Some(pane) = pane_at(rows, file, mouse.column, mouse.row) {
+            self.focus = pane;
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        if self.picture().is_some() && layout.picture.contains(at) {
+            self.pan = Some((mouse.column, mouse.row));
+        }
+    }
+
+    async fn perform(
+        &mut self,
+        action: Action,
+        snapshot: &Snapshot,
+        layout: &Layout,
+    ) -> io::Result<()> {
+        match action {
+            Action::Quit | Action::Nothing => {}
+            Action::Scroll(by) => {
+                let max = snapshot.rows.len().saturating_sub(1) as i64;
+                self.offset = (self.offset as i64 + by as i64).clamp(0, max) as usize;
+            }
+            Action::ScrollFile(motion) => self.scroll_file(motion, layout),
+            Action::MoveCursor(motion) => {
+                let (row, rows) = (snapshot.selected.unwrap_or(0), snapshot.rows.len());
+                let page = layout.targets.rows.height as usize;
+                let row = motion.wanted(row, rows.saturating_sub(1), page);
+                self.command(Command::SelectRow { row }).await;
+            }
+            Action::Focus(pane) => self.focus_on(pane),
+            Action::GrabDivider(column) => {
+                let tree = layout.panes.tree.map(|pane| pane.width).unwrap_or_default();
+                self.grab = Some(tree.saturating_sub(column));
+            }
+            Action::Split(column) => {
+                // Clamped as it is stored rather than only as it is drawn: a
+                // width kept past the limit would have to be dragged back
+                // through the slack before anything moved.
+                let wanted = column.saturating_add(self.grab.unwrap_or(0));
+                self.split = Some(wanted.clamp(
+                    render::TREE_MIN_WIDTH,
+                    layout.area.width.saturating_sub(render::VIEWER_MIN_WIDTH),
+                ));
+            }
+            Action::Release => {
+                self.grab = None;
+                self.pan = None;
+            }
+            // The key works from the tree too, where a single pane leaves the
+            // picture no size to zoom in.
+            Action::Zoom(_) if layout.panes.viewer.is_none() => {}
+            Action::Zoom(step) => {
+                if let Some(picture) = self.picture() {
+                    picture.zoom(step, layout.picture);
+                }
+            }
+            Action::Pan(right, down) => {
+                if let Some(picture) = self.picture() {
+                    picture.pan(right, down, layout.picture);
+                }
+            }
+            // Dragging moves the picture with the pointer, so the view goes the
+            // other way.
+            Action::PanTo(column, row) => {
+                if let (Some((from_column, from_row)), Some(picture)) = (self.pan, self.picture()) {
+                    picture.pan(
+                        from_column as i64 - column as i64,
+                        from_row as i64 - row as i64,
+                        layout.picture,
+                    );
+                    self.pan = Some((column, row));
+                }
+            }
+            // With one pane there is nothing to fold beside it: the same
+            // control goes to the other one.
+            Action::Fold if layout.targets.single => self.focus_on(match self.focus {
+                Focus::Tree => Focus::Viewer,
+                Focus::Viewer => Focus::Tree,
+            }),
+            Action::Fold => {
+                self.display.folded = !self.display.folded;
+                // Nothing to move the keyboard to while it is away.
+                if self.display.folded {
+                    self.focus_on(Focus::Viewer);
+                }
+            }
+            Action::LineNumbers => self.display.numbers = !self.display.numbers,
+            Action::Marks => self.display.marks = !self.display.marks,
+            Action::Wrap => self.display.wrap = !self.display.wrap,
+            Action::Mouse => {
+                self.display.mouse = !self.display.mouse;
+                capture_mouse(self.display.mouse)?;
+            }
+            // One key for the whole arrangement, since wanting to copy
+            // something is one thought rather than three.
+            Action::Copy => {
+                if self.display.copy_mode() {
+                    self.focus_on(Focus::Viewer);
+                }
+                capture_mouse(self.display.mouse)?;
+            }
+            Action::Run(command) => self.command(command).await,
+        }
+        Ok(())
+    }
+
+    async fn command(&mut self, command: Command) {
+        // Reading a directory is blocking and unbounded — a hung network mount
+        // can hold it for a minute — so it must not run on a runtime worker.
+        if command.may_block() {
+            let session = self.session.clone();
+            let _ = tokio::task::spawn_blocking(move || session.apply(command)).await;
+            return;
+        }
+        // Enter and `→` are a deliberate "open this", so the keyboard goes with
+        // it. The cursor merely landing on a file shows it without taking the
+        // keyboard away.
+        let deliberate = matches!(command, Command::View { path: Some(_) });
+        self.session.apply(command);
+        if deliberate {
+            self.focus = Focus::Viewer;
+        }
+    }
+
+    fn picture(&mut self) -> Option<&mut viewer::Picture> {
+        self.viewer.as_mut().and_then(Viewer::picture_mut)
+    }
+
+    /// Going to the file says it is what is being worked on, which puts the
+    /// cursor back on it when it had been left on a directory.
+    fn focus_on(&mut self, pane: Focus) {
+        self.focus = pane;
+        if pane == Focus::Viewer {
+            self.use_file();
+        }
+    }
+
+    fn use_file(&self) {
+        if let Some(showing) = &self.viewer {
+            self.session.apply(Command::View {
+                path: Some(showing.path.to_path_buf()),
+            });
+        }
+    }
+
+    fn scroll_file(&mut self, motion: Motion, layout: &Layout) {
+        // A picture scrolls on its own: its rows are not the lines the browser
+        // shares a position in.
+        if let Some(picture) = self.picture() {
+            let (top, rows) = picture.rows(layout.picture);
+            let to = motion.applied_to(top, rows, layout.picture.height as usize);
+            picture.pan(0, to as i64 - top as i64, layout.picture);
+            self.use_file();
+        } else if let Some(showing) = &mut self.viewer {
+            let page = layout.targets.file.height as usize;
+            // Wrapped, it moves by screen rows and tells the session only when
+            // that crosses into another line.
+            let line = match showing.wrapped() {
+                Some((at, total)) => showing.scroll_rows(motion.applied_to(at, total, page)),
+                None => motion.to_share(showing.offset, showing.line_count(), page),
+            };
+            if let Some(line) = line {
+                self.session.apply(Command::ScrollView { line });
+            }
+        }
+    }
+
+    /// A slow read of something the cursor has since left is dropped on the
+    /// floor rather than drawn.
+    fn finish_read(&mut self, done: Read) {
+        if let Some(showing) = &mut self.viewer {
+            if showing.path == done.path && showing.edited == done.edited {
+                showing.fill(done.preview, done.runs);
+            }
+        }
+    }
+
+    fn finish_drawing(&mut self, done: Drawing) {
+        if let Some(showing) = &mut self.viewer {
+            if showing.path == done.path {
+                showing.show(done.fit, done.pixels, done.drawn);
             }
         }
     }
@@ -528,16 +629,6 @@ fn spawn_drawing(path: Arc<Path>, fit: (u16, u16), done: tokio::sync::mpsc::Send
             drawn,
         });
     });
-}
-
-/// Says the file is what is being worked on, which puts the cursor back on it
-/// when it had been left on a directory.
-fn use_file(session: &Session, viewer: Option<&Viewer>) {
-    if let Some(showing) = viewer {
-        session.apply(Command::View {
-            path: Some(showing.path.to_path_buf()),
-        });
-    }
 }
 
 /// Which pane has the keyboard. The tree's cursor and the file's scroll are
@@ -773,31 +864,19 @@ impl Display {
         self.restore.is_some()
     }
 
-    /// Whether treex is holding the mouse or the terminal is. The terminal
-    /// cannot select while treex has it.
-    fn set_mouse(&mut self, on: bool) -> io::Result<()> {
-        self.mouse = on;
-        let mut out = io::stdout();
-        if on {
-            execute!(out, EnableMouseCapture)
-        } else {
-            execute!(out, DisableMouseCapture)
-        }
-    }
-
     /// Everything out of the way of a selection, or back as it was.
     ///
     /// It remembers rather than toggling blindly, so a reader who had already
     /// folded the tree does not get it back on the way out. Returns whether it
     /// is now engaged, since that is also when the file wants the keyboard.
-    fn copy_mode(&mut self) -> io::Result<bool> {
+    fn copy_mode(&mut self) -> bool {
         match self.restore.take() {
             Some([folded, numbers, marks, mouse]) => {
                 self.folded = folded;
                 self.numbers = numbers;
                 self.marks = marks;
-                self.set_mouse(mouse)?;
-                Ok(false)
+                self.mouse = mouse;
+                false
             }
             None => {
                 self.restore = Some([self.folded, self.numbers, self.marks, self.mouse]);
@@ -806,10 +885,21 @@ impl Display {
                 // A `·` for every space would be copied as a `·`, which is the
                 // whole thing this is getting out of the way of.
                 self.marks = false;
-                self.set_mouse(false)?;
-                Ok(true)
+                self.mouse = false;
+                true
             }
         }
+    }
+}
+
+/// Whether treex is holding the mouse or the terminal is. The terminal cannot
+/// select while treex has it.
+fn capture_mouse(on: bool) -> io::Result<()> {
+    let mut out = io::stdout();
+    if on {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
     }
 }
 
@@ -839,6 +929,8 @@ enum Action {
     /// alone.
     Scroll(i32),
     ScrollFile(Motion),
+    /// Move the cursor by screenfuls of the tree.
+    MoveCursor(Motion),
     Focus(Focus),
     /// The pointer took hold of the divider at this column.
     GrabDivider(u16),
@@ -872,6 +964,7 @@ enum Action {
 enum Motion {
     By(i64),
     Page(i64),
+    Half(i64),
     Top,
     Bottom,
 }
@@ -892,23 +985,24 @@ impl Motion {
     /// The first visible line this motion asks for, clamped to a pane `page`
     /// lines tall showing a file of `lines`.
     fn applied_to(self, from: usize, lines: usize, page: usize) -> usize {
-        let last = lines.saturating_sub(page.max(1)) as i64;
+        self.wanted(from, lines.saturating_sub(page.max(1)), page)
+    }
+
+    /// From `from`, no further than `last`.
+    fn wanted(self, from: usize, last: usize, page: usize) -> usize {
+        let last = last as i64;
         let wanted = match self {
             Motion::By(by) => from as i64 + by,
             Motion::Page(pages) => from as i64 + pages * page.max(1) as i64,
+            Motion::Half(halves) => from as i64 + halves * (page / 2).max(1) as i64,
             Motion::Top => 0,
             Motion::Bottom => last,
         };
-        wanted.clamp(0, last.max(0)) as usize
+        wanted.clamp(0, last) as usize
     }
 }
 
-fn handle_key(
-    key: KeyEvent,
-    snapshot: &crate::state::Snapshot,
-    focus: Focus,
-    has_file: bool,
-) -> Action {
+fn handle_key(key: KeyEvent, snapshot: &Snapshot, focus: Focus, has_file: bool) -> Action {
     // Getting out of the way, so that the terminal's own selection lands on
     // nothing but the file.
     //
@@ -955,12 +1049,10 @@ fn file_key(key: KeyEvent) -> Option<Action> {
     match (key.code, key.modifiers) {
         (KeyCode::Down, _) | (KeyCode::Char('j'), _) => scroll(Motion::By(1)),
         (KeyCode::Up, _) | (KeyCode::Char('k'), _) => scroll(Motion::By(-1)),
-        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-            scroll(Motion::Page(1))
-        }
-        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-            scroll(Motion::Page(-1))
-        }
+        (KeyCode::PageDown, _) => scroll(Motion::Page(1)),
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => scroll(Motion::Half(1)),
+        (KeyCode::PageUp, _) => scroll(Motion::Page(-1)),
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => scroll(Motion::Half(-1)),
         (KeyCode::Home, _) | (KeyCode::Char('g'), _) => scroll(Motion::Top),
         (KeyCode::End, _) | (KeyCode::Char('G'), _) => scroll(Motion::Bottom),
         // Back to the tree, not out of the file. Something is always on
@@ -973,7 +1065,7 @@ fn file_key(key: KeyEvent) -> Option<Action> {
     }
 }
 
-fn tree_key(key: KeyEvent, snapshot: &crate::state::Snapshot) -> Action {
+fn tree_key(key: KeyEvent, snapshot: &Snapshot) -> Action {
     let current = snapshot.selected.and_then(|i| snapshot.rows.get(i));
     let run = |cmd| Action::Run(cmd);
 
@@ -984,8 +1076,12 @@ fn tree_key(key: KeyEvent, snapshot: &crate::state::Snapshot) -> Action {
 
         (KeyCode::Down, _) | (KeyCode::Char('j'), _) => run(Command::MoveSelection { delta: 1 }),
         (KeyCode::Up, _) | (KeyCode::Char('k'), _) => run(Command::MoveSelection { delta: -1 }),
-        (KeyCode::PageDown, _) => run(Command::MoveSelection { delta: 20 }),
-        (KeyCode::PageUp, _) => run(Command::MoveSelection { delta: -20 }),
+        (KeyCode::PageDown, _) => Action::MoveCursor(Motion::Page(1)),
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => Action::MoveCursor(Motion::Half(1)),
+
+        (KeyCode::PageUp, _) => Action::MoveCursor(Motion::Page(-1)),
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => Action::MoveCursor(Motion::Half(-1)),
+
         (KeyCode::Home, _) | (KeyCode::Char('g'), _) => run(Command::SelectRow { row: 0 }),
         (KeyCode::End, _) | (KeyCode::Char('G'), _) => run(Command::SelectRow {
             row: snapshot.rows.len().saturating_sub(1),
@@ -1038,7 +1134,7 @@ fn tree_key(key: KeyEvent, snapshot: &crate::state::Snapshot) -> Action {
 
 fn handle_mouse(
     mouse: MouseEvent,
-    snapshot: &crate::state::Snapshot,
+    snapshot: &Snapshot,
     panes: Panes,
     offset: usize,
     opts: &TuiOptions,
@@ -1203,62 +1299,21 @@ mod tests {
     }
 
     #[test]
-    fn right_expands_a_directory_but_opens_a_file() {
-        let rows = vec![row("dir", true, false), row("a.txt", false, false)];
-
-        let on_dir = snapshot(rows.clone(), 0, None);
-        assert_eq!(
-            press(KeyCode::Right, &on_dir),
-            Action::Run(Command::Expand {
-                path: "/root/dir".into()
-            })
-        );
-
-        let on_file = snapshot(rows, 1, None);
-        assert_eq!(
-            press(KeyCode::Right, &on_file),
-            Action::Run(Command::View {
-                path: Some("/root/a.txt".into())
-            })
-        );
-    }
-
-    #[test]
-    fn left_belongs_to_the_tree_now_that_the_pane_is_not_a_mode() {
-        let rows = vec![row("dir", true, true)];
-        let collapse = Action::Run(Command::Collapse {
-            path: "/root/dir".into(),
-        });
-
-        // A file being up is the normal state, so it cannot be what `←`
-        // answers: it collapses, exactly as it would with nothing open.
-        assert_eq!(
-            press(KeyCode::Left, &snapshot(rows.clone(), 0, Some(0))),
-            collapse
-        );
-        assert_eq!(press(KeyCode::Left, &snapshot(rows, 0, None)), collapse);
-    }
-
-    #[test]
-    fn arrow_keys_never_touch_the_disk() {
+    fn terminal_no_waiting() {
         let snap = snapshot(vec![row("dir", true, false)], 0, None);
-        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Home, KeyCode::End] {
+        for (code, waits) in [
+            (KeyCode::Up, false),
+            (KeyCode::Down, false),
+            (KeyCode::Home, false),
+            (KeyCode::End, false),
+            (KeyCode::Char('2'), true),
+            (KeyCode::Char('3'), true),
+            (KeyCode::Char('E'), true),
+            (KeyCode::Char('r'), true),
+            (KeyCode::Char('.'), true),
+        ] {
             match press(code, &snap) {
-                Action::Run(cmd) => assert!(
-                    !cmd.may_block(),
-                    "{code:?} would be sent to a blocking thread"
-                ),
-                other => panic!("{code:?} did nothing: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn expanding_and_refreshing_are_the_blocking_ones() {
-        let snap = snapshot(vec![row("dir", true, false)], 0, None);
-        for code in [KeyCode::Char('r'), KeyCode::Char('E'), KeyCode::Char('.')] {
-            match press(code, &snap) {
-                Action::Run(cmd) => assert!(cmd.may_block(), "{code:?} reads the filesystem"),
+                Action::Run(command) => assert_eq!(command.may_block(), waits, "{code:?}"),
                 other => panic!("{code:?} did nothing: {other:?}"),
             }
         }
@@ -1294,21 +1349,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn q_and_ctrl_c_quit() {
-        let snap = snapshot(vec![row("a", false, false)], 0, None);
-        assert_eq!(press(KeyCode::Char('q'), &snap), Action::Quit);
-        assert_eq!(
-            handle_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                &snap,
-                Focus::Tree,
-                false,
-            ),
-            Action::Quit
-        );
-    }
-
     fn click(column: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1316,87 +1356,6 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
-    }
-
-    /// A press on a screen row, which with the area starting at y = 0 is also
-    /// the row index.
-    fn tap_row(snap: &Snapshot, index: u16) -> Action {
-        handle_mouse(
-            click(6, index),
-            snap,
-            Panes {
-                rows: Rect::new(0, 0, 40, 10),
-                file: Rect::default(),
-                modes: ModeZones::default(),
-                divider: None,
-                fold: Rect::default(),
-                zoom: None,
-                scrollers: None,
-                single: false,
-            },
-            0,
-            &TuiOptions::default(),
-            Held::Nothing,
-        )
-    }
-
-    #[test]
-    fn one_press_on_a_file_is_all_it_takes() {
-        let snap = snapshot(
-            vec![row("dir", true, false), row("a.txt", false, false)],
-            0,
-            None,
-        );
-        // Selecting a file is what shows it, so there is nothing for a second
-        // press to mean.
-        assert_eq!(
-            tap_row(&snap, 1),
-            Action::Run(Command::Select {
-                path: "/root/a.txt".into()
-            })
-        );
-        assert_eq!(
-            tap_row(&snap, 1),
-            Action::Run(Command::Select {
-                path: "/root/a.txt".into()
-            }),
-            "a second press is the same press, not a different gesture"
-        );
-    }
-
-    #[test]
-    fn a_press_goes_into_the_file_where_only_one_pane_fits() {
-        let snap = snapshot(
-            vec![row("dir", true, false), row("a.txt", false, false)],
-            0,
-            None,
-        );
-        let tap = |index| {
-            handle_mouse(
-                click(6, index),
-                &snap,
-                Panes {
-                    rows: Rect::new(0, 0, 40, 10),
-                    single: true,
-                    ..Panes::default()
-                },
-                0,
-                &TuiOptions::default(),
-                Held::Nothing,
-            )
-        };
-        assert_eq!(
-            tap(1),
-            Action::Run(Command::View {
-                path: Some("/root/a.txt".into())
-            })
-        );
-        assert_eq!(
-            tap(0),
-            Action::Run(Command::Toggle {
-                path: "/root/dir".into()
-            })
-        );
     }
 
     #[test]
@@ -1427,66 +1386,69 @@ mod tests {
     }
 
     #[test]
-    fn the_right_button_does_nothing() {
-        let snap = snapshot(
-            vec![row("dir", true, false), row("a.txt", false, false)],
-            0,
-            None,
-        );
-        for index in [0, 1] {
-            let event = MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: 6,
-                row: index,
-                modifiers: KeyModifiers::NONE,
-            };
+    fn terminal_follow_cursor() {
+        for row in crate::spec::table("terminal.follow-cursor") {
+            let (from, cursor) = (row.number("first row"), row.maybe("cursor"));
+            let first = clamp_offset(from, cursor, row.number("height"), row.number("rows"));
             assert_eq!(
-                handle_mouse(
-                    event,
-                    &snap,
-                    Panes {
-                        rows: Rect::new(0, 0, 40, 10),
-                        file: Rect::default(),
-                        modes: ModeZones::default(),
-                        divider: None,
-                        fold: Rect::default(),
-                        zoom: None,
-                        scrollers: None,
-                        single: false,
-                    },
-                    0,
-                    &TuiOptions::default(),
-                    Held::Nothing,
-                ),
-                Action::Nothing,
-                "the right button is reserved, so it must not act on row {index}"
+                first,
+                row.number::<usize>("=> first row"),
+                "{from} {cursor:?}"
             );
         }
     }
 
     #[test]
-    fn offset_follows_the_selection_into_view() {
-        assert_eq!(clamp_offset(0, Some(30), 10, 100), 21);
-        assert_eq!(clamp_offset(50, Some(3), 10, 100), 3);
-        assert_eq!(clamp_offset(0, Some(5), 10, 100), 0);
+    fn terminal_cursor_visible() {
+        crate::spec::random(5000, |random| {
+            let (rows, height) = (1 + random.up_to(60), 1 + random.up_to(30));
+            let cursor = random.up_to(rows - 1);
+            let first = clamp_offset(random.up_to(80), Some(cursor), height, rows);
+            assert!(first <= cursor && cursor < first + height);
+        });
     }
 
-    /// The wheel's case: with nothing to reveal, an offset is left where it
-    /// was put. The tree scrolls away from the cursor and stays there.
-    #[test]
-    fn an_offset_with_no_cursor_to_reveal_is_left_alone() {
-        assert_eq!(clamp_offset(40, None, 10, 100), 40);
-        assert_eq!(
-            clamp_offset(40, Some(0), 10, 100),
-            0,
-            "a moved cursor still wins"
-        );
+    fn motion(name: &str) -> Motion {
+        let by = |rest: &str| rest.parse().unwrap();
+        match name.split_once(' ') {
+            Some((lines, "line")) => Motion::By(by(lines)),
+            Some((pages, "page")) => Motion::Page(by(pages)),
+            Some((halves, "half")) => Motion::Half(by(halves)),
+            _ if name == "top" => Motion::Top,
+            _ if name == "end" => Motion::Bottom,
+            _ => panic!("no such move: {name}"),
+        }
     }
 
     #[test]
-    fn offset_never_scrolls_past_the_end() {
-        assert_eq!(clamp_offset(99, None, 10, 20), 10);
-        assert_eq!(clamp_offset(5, None, 10, 3), 0);
+    fn terminal_scroll() {
+        for row in crate::spec::table("terminal.scroll") {
+            let (from, name) = (row.number("from"), row.get("move"));
+            let line = motion(name).to_share(from, row.number("lines"), row.number("height"));
+            assert_eq!(line, row.maybe("=> line"), "{name} from {from}");
+        }
+    }
+
+    #[test]
+    fn terminal_scroll_range() {
+        crate::spec::random(5000, |random| {
+            let (lines, height) = (random.up_to(60), random.up_to(30));
+            let by = random.up_to(200) as i64 - 100;
+            let motions = [
+                Motion::By(by),
+                Motion::Page(by),
+                Motion::Half(by),
+                Motion::Top,
+                Motion::Bottom,
+            ];
+            let line = random
+                .pick(&motions)
+                .applied_to(random.up_to(80), lines, height);
+            assert!(
+                line <= lines.saturating_sub(height),
+                "{line} of {lines} in {height}"
+            );
+        });
     }
 
     #[test]
@@ -1537,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_moves_between_the_panes_and_does_nothing_without_one() {
+    fn terminal_tab() {
         let snap = snapshot(vec![row("a.txt", false, false)], 0, Some(0));
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
 
@@ -1678,29 +1640,211 @@ mod tests {
         assert_eq!((folded.x, folded.y), (0, 0));
     }
 
-    /// The three that clear the way for the terminal's own selection.
+    /// An action in the words of the spec.
+    fn said(action: Action) -> String {
+        let cursor_to = |path: &std::path::Path| match path.file_name() {
+            Some(name) if name == "root" => "cursor to the parent",
+            _ => "cursor to the file",
+        };
+        let fixed = match action {
+            Action::Nothing => "nothing",
+            Action::Quit => "quit",
+            Action::Focus(Focus::Tree) => "keyboard to the tree",
+            Action::Focus(Focus::Viewer) => "keyboard to the file",
+            Action::Fold => "fold the tree",
+            Action::LineNumbers => "line numbers",
+            Action::Marks => "whitespace marks",
+            Action::Wrap => "wrap",
+            Action::Mouse => "mouse",
+            Action::Copy => "copy mode",
+            Action::Zoom(1) => "zoom in",
+            Action::Zoom(-1) => "zoom out",
+            Action::Zoom(0) => "zoom to fit",
+            Action::Pan(4, 0) => "picture 4 right",
+            Action::Pan(-4, 0) => "picture 4 left",
+            Action::ScrollFile(Motion::Top) => "file to the top",
+            Action::ScrollFile(Motion::Bottom) => "file to the end",
+            Action::ScrollFile(Motion::By(by)) => return format!("file {by:+} line"),
+            Action::ScrollFile(Motion::Page(by)) => return format!("file {by:+} page"),
+            Action::ScrollFile(Motion::Half(by)) => return format!("file {by:+} half"),
+            Action::MoveCursor(Motion::Page(by)) => return format!("cursor {by:+} page"),
+            Action::MoveCursor(Motion::Half(by)) => return format!("cursor {by:+} half"),
+            Action::Run(Command::MoveSelection { delta }) => return format!("cursor {delta:+}"),
+            Action::Run(Command::SelectRow { row }) => return format!("cursor to row {row}"),
+            Action::Run(Command::ExpandDepth { depth }) => return format!("open {depth} levels"),
+            Action::Run(Command::Expand { .. }) => "open the folder",
+            Action::Run(Command::Collapse { .. }) => "close the folder",
+            Action::Run(Command::Toggle { .. }) => "open or close the folder",
+            Action::Run(Command::View { path: Some(_) }) => "go into the file",
+            Action::Run(Command::Select { path }) => cursor_to(&path),
+            Action::Run(Command::CollapseAll) => "close everything",
+            Action::Run(Command::Refresh) => "read again",
+            Action::Run(Command::SetHidden { show: false }) => "hide dotfiles",
+            other => return format!("{other:?}"),
+        };
+        fixed.into()
+    }
+
+    /// What each of `keys` does with the cursor on row `on`, as `(key, words)`.
+    fn typed(keys: &str, on: usize, focus: Focus, has_file: bool) -> Vec<(String, String)> {
+        let snap = snapshot(
+            vec![
+                row("", true, true),
+                row("open", true, true),
+                row("closed", true, false),
+                row("a.txt", false, false),
+            ],
+            on,
+            None,
+        );
+        keys.split(' ')
+            .map(|key| {
+                let (modifiers, name) = if let Some(name) = key.strip_prefix("Ctrl-") {
+                    (KeyModifiers::CONTROL, name)
+                } else if let Some(name) = key.strip_prefix("Shift-") {
+                    (KeyModifiers::SHIFT, name)
+                } else {
+                    (KeyModifiers::NONE, key)
+                };
+                let code = match name {
+                    "↓" => KeyCode::Down,
+                    "↑" => KeyCode::Up,
+                    "←" => KeyCode::Left,
+                    "→" => KeyCode::Right,
+                    "PgDn" => KeyCode::PageDown,
+                    "PgUp" => KeyCode::PageUp,
+                    "Home" => KeyCode::Home,
+                    "End" => KeyCode::End,
+                    "Enter" => KeyCode::Enter,
+                    "Space" => KeyCode::Char(' '),
+                    "Tab" => KeyCode::Tab,
+                    "Esc" => KeyCode::Esc,
+                    _ => KeyCode::Char(name.parse().unwrap()),
+                };
+                let action = handle_key(KeyEvent::new(code, modifiers), &snap, focus, has_file);
+                (key.to_string(), said(action))
+            })
+            .collect()
+    }
+
+    const ON_FILE: usize = 3;
+
     #[test]
-    fn getting_out_of_the_way_is_three_toggles() {
-        let snap = snapshot(vec![row("a.txt", false, false)], 0, Some(0));
-        let with_file =
-            |code, focus| handle_key(KeyEvent::new(code, KeyModifiers::NONE), &snap, focus, true);
-
-        // From either pane, since a reader may be in either.
-        for focus in [Focus::Tree, Focus::Viewer] {
-            assert_eq!(with_file(KeyCode::Char('b'), focus), Action::Fold);
-            assert_eq!(with_file(KeyCode::Char('#'), focus), Action::LineNumbers);
-            assert_eq!(with_file(KeyCode::Char(','), focus), Action::Marks);
-            assert_eq!(with_file(KeyCode::Char('w'), focus), Action::Wrap);
-            assert_eq!(with_file(KeyCode::Char('m'), focus), Action::Mouse);
+    fn terminal_tree_keys() {
+        for row in crate::spec::table("terminal.tree-keys") {
+            let on = match row.get("on") {
+                "open folder" => 1,
+                "closed folder" => 2,
+                "file" => ON_FILE,
+                other => panic!("no row for {other}"),
+            };
+            for (key, does) in typed(row.get("keys"), on, Focus::Tree, false) {
+                assert_eq!(does, row.get("=> does"), "{key} on {}", row.get("on"));
+            }
         }
+    }
 
-        assert_eq!(with_file(KeyCode::Char('c'), Focus::Tree), Action::Copy);
+    #[test]
+    fn terminal_file_keys() {
+        for row in crate::spec::table("terminal.file-keys") {
+            for (key, does) in typed(row.get("keys"), ON_FILE, Focus::Viewer, true) {
+                assert_eq!(does, row.get("=> does"), "{key}");
+            }
+        }
+    }
 
-        // With no file up there is nothing to get out of the way of, but the
-        // mouse is still the terminal's to take back.
-        assert_eq!(press(KeyCode::Char('b'), &snap), Action::Nothing);
-        assert_eq!(press(KeyCode::Char('c'), &snap), Action::Nothing);
-        assert_eq!(press(KeyCode::Char('m'), &snap), Action::Mouse);
+    #[test]
+    fn terminal_view_keys() {
+        for row in crate::spec::table("terminal.view-keys") {
+            for focus in [Focus::Tree, Focus::Viewer] {
+                let open = row.yes("file open");
+                if !open && focus == Focus::Viewer {
+                    continue;
+                }
+                for (key, does) in typed(row.get("keys"), ON_FILE, focus, open) {
+                    assert_eq!(does, row.get("=> does"), "{key}, keyboard in {focus:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_copy_mode() {
+        let mut display = Display::new(true);
+        for row in crate::spec::table("terminal.copy-mode") {
+            let expected = ["tree folded", "numbers", "marks", "mouse"].map(|c| row.yes(c));
+            match row.get("when") {
+                "before" => {
+                    [
+                        display.folded,
+                        display.numbers,
+                        display.marks,
+                        display.mouse,
+                    ] = expected;
+                }
+                "after `c`" => assert!(display.copy_mode()),
+                "after `c` `c`" => assert!(!display.copy_mode()),
+                other => panic!("{other}"),
+            }
+            let now = [
+                display.folded,
+                display.numbers,
+                display.marks,
+                display.mouse,
+            ];
+            assert_eq!(now, expected, "{}", row.get("when"));
+        }
+    }
+
+    #[test]
+    fn terminal_click() {
+        for spec in crate::spec::table("terminal.click") {
+            let rows = vec![row("dir", true, false), row("a.txt", false, false)];
+            let index = u16::from(spec.get("on") == "file");
+            let mut event = click(6, index);
+            if spec.get("button") == "right" {
+                event.kind = MouseEventKind::Down(MouseButton::Right);
+            }
+            let panes = Panes {
+                rows: Rect::new(0, 0, 40, 10),
+                single: !spec.yes("room for both panes"),
+                ..Panes::default()
+            };
+            let options = TuiOptions::default();
+            let snap = snapshot(rows, 0, None);
+            let action = handle_mouse(event, &snap, panes, 0, &options, Held::Nothing);
+            assert_eq!(said(action), spec.get("=> does"), "{}", spec.get("on"));
+        }
+    }
+
+    fn widths(width: u16, open: bool, split: Option<u16>, folded: bool, file: bool) -> [u16; 2] {
+        let panes = render::panes(Rect::new(0, 0, width, 30), open, split, folded, file);
+        [panes.tree, panes.viewer].map(|pane| pane.map_or(0, |pane| pane.width))
+    }
+
+    #[test]
+    fn terminal_panes() {
+        for row in crate::spec::table("terminal.panes") {
+            let (width, split) = (row.number("width"), row.maybe("divider at"));
+            let (open, folded) = (row.yes("file open"), row.yes("folded"));
+            let shared = widths(width, open, split, folded, row.get("keyboard") == "file");
+            let expected: [u16; 2] = [row.number("=> tree"), row.number("=> file")];
+            assert_eq!(shared, expected, "{width} {open} {split:?} {folded}");
+        }
+    }
+
+    #[test]
+    fn terminal_panes_fill() {
+        crate::spec::random(5000, |random| {
+            let width = 1 + random.up_to(300) as u16;
+            let split = random.coin().then_some(random.up_to(320) as u16);
+            let [tree, file] = widths(width, random.coin(), split, random.coin(), random.coin());
+            assert_eq!(tree + file, width);
+            assert!(
+                tree == 0 || file == 0 || (tree >= 26 && file >= 46),
+                "{tree} {file}"
+            );
+        });
     }
 
     #[test]
@@ -1775,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_whichever_pane_it_is_over() {
+    fn terminal_wheel() {
         let snap = snapshot(vec![row("a.txt", false, false)], 0, Some(0));
         let panes = Panes {
             rows: Rect::new(0, 0, 20, 10),
@@ -1818,35 +1962,6 @@ mod tests {
         assert_eq!(pane_at(rows, Rect::default(), 25, 2), None);
     }
 
-    #[test]
-    fn a_narrow_terminal_shows_the_pane_the_keyboard_is_in() {
-        let wide = render::panes(Rect::new(0, 0, 120, 30), true, None, false, false);
-        assert!(wide.tree.is_some() && wide.viewer.is_some());
-        assert!(
-            wide.tree.unwrap().width >= render::TREE_MIN_WIDTH,
-            "the tree never gets less than it can draw a path in"
-        );
-
-        let narrow =
-            |folded, reading| render::panes(Rect::new(0, 0, 60, 30), true, None, folded, reading);
-        // Folded is what `c` leaves behind; it must not strand the keyboard in
-        // a tree that is not drawn.
-        for folded in [false, true] {
-            let tree = narrow(folded, false);
-            assert!(tree.viewer.is_none(), "landing on a file is not entering");
-            assert_eq!(tree.tree.unwrap().width, 60);
-
-            let file = narrow(folded, true);
-            assert!(file.tree.is_none(), "60 columns cannot hold both panes");
-            assert_eq!(file.viewer.unwrap().width, 60);
-        }
-
-        // Nothing open: the tree has it all, as it always did.
-        let closed = render::panes(Rect::new(0, 0, 120, 30), false, None, false, false);
-        assert!(closed.tree.is_some() && closed.viewer.is_none());
-        assert_eq!(closed.tree.unwrap().width, 120);
-    }
-
     /// A press on the divider, a drag, and the release that ends it.
     fn divider_drag(dragging: bool, event: MouseEvent) -> Action {
         let snap = snapshot(vec![row("a.txt", false, false)], 0, Some(0));
@@ -1884,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn the_divider_can_be_taken_hold_of_from_either_of_its_columns() {
+    fn terminal_divider() {
         let press = MouseEventKind::Down(MouseButton::Left);
         assert_eq!(divider_drag(false, at(press, 19)), Action::GrabDivider(19));
         assert_eq!(divider_drag(false, at(press, 20)), Action::GrabDivider(20));
@@ -1893,10 +2008,7 @@ mod tests {
             divider_drag(false, at(press, 18)),
             Action::Run(Command::Select { .. })
         ));
-    }
 
-    #[test]
-    fn dragging_moves_the_divider_and_the_button_coming_up_ends_it() {
         let drag = MouseEventKind::Drag(MouseButton::Left);
         assert_eq!(divider_drag(true, at(drag, 40)), Action::Split(40));
         assert_eq!(
@@ -1907,36 +2019,6 @@ mod tests {
         assert_eq!(
             divider_drag(true, at(MouseEventKind::Up(MouseButton::Left), 40)),
             Action::Release
-        );
-    }
-
-    #[test]
-    fn a_dragged_split_is_honored_and_kept_off_both_minimums() {
-        let area = Rect::new(0, 0, 120, 30);
-        let at = |split| {
-            render::panes(area, true, Some(split), false, false)
-                .tree
-                .unwrap()
-                .width
-        };
-
-        assert_eq!(at(70), 70, "a width that fits is taken as asked");
-        assert_eq!(at(5), render::TREE_MIN_WIDTH, "the tree keeps its minimum");
-        assert_eq!(
-            at(119),
-            120 - render::VIEWER_MIN_WIDTH,
-            "and so does the file"
-        );
-
-        // Past the default cap, which only applies when nobody chose.
-        assert!(at(90) > 60);
-        assert_eq!(
-            render::panes(area, true, None, false, false)
-                .tree
-                .unwrap()
-                .width,
-            30,
-            "the default is a sidebar's share, not half the screen"
         );
     }
 
@@ -1966,40 +2048,5 @@ mod tests {
         );
         assert_eq!(folded.viewer.unwrap().width, 120);
         assert_eq!(folded.divider(), None, "and nothing left to drag");
-    }
-
-    #[test]
-    fn a_motion_is_clamped_to_the_pane_it_is_made_in() {
-        // 100 lines in a window 10 tall: line 90 is as far as it goes.
-        let ten = |motion: Motion, from| motion.applied_to(from, 100, 10);
-
-        assert_eq!(ten(Motion::By(1), 0), 1);
-        assert_eq!(ten(Motion::By(-1), 0), 0, "never past the top");
-        assert_eq!(ten(Motion::Page(1), 0), 10);
-        assert_eq!(ten(Motion::Bottom, 0), 90);
-        assert_eq!(ten(Motion::By(1), 90), 90, "nor past the end");
-        assert_eq!(ten(Motion::Top, 90), 0);
-
-        // A file that fits has nowhere to go at all.
-        assert_eq!(Motion::Bottom.applied_to(0, 5, 40), 0);
-    }
-
-    #[test]
-    fn a_scroll_this_pane_cannot_make_is_not_shared() {
-        // 100 lines, 10 on screen, already at the end.
-        assert_eq!(Motion::By(1).to_share(90, 100, 10), None);
-        assert_eq!(Motion::Bottom.to_share(90, 100, 10), None);
-        assert_eq!(Motion::By(-1).to_share(0, 100, 10), None);
-        // A file that fits has no scrolling to share at all.
-        assert_eq!(Motion::Page(1).to_share(0, 5, 40), None);
-
-        // A move it can make is shared, clamped to what it can show.
-        assert_eq!(Motion::By(1).to_share(0, 100, 10), Some(1));
-        assert_eq!(Motion::Page(5).to_share(0, 100, 10), Some(50));
-        assert_eq!(
-            Motion::Page(20).to_share(0, 100, 10),
-            Some(90),
-            "clamped, but a move"
-        );
     }
 }

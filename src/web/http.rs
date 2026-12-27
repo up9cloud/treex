@@ -299,15 +299,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_escapes_come_back() {
-        assert_eq!(decode_path("/f/a%20b.txt"), "/f/a b.txt");
-        assert_eq!(decode_path("/f/hash%23q%3F.txt"), "/f/hash#q?.txt");
-        assert_eq!(
-            decode_path("/f/%E4%B8%AD%E6%96%87.txt"),
-            "/f/\u{4e2d}\u{6587}.txt"
-        );
-        // A stray percent is data, not a parse error.
-        assert_eq!(decode_path("/f/100%"), "/f/100%");
-        assert_eq!(decode_path("/f/%zz"), "/f/%zz");
+    fn web_escapes() {
+        for row in crate::spec::table("web.escapes") {
+            assert_eq!(decode_path(row.get("address")), row.get("=> path"));
+        }
     }
 }

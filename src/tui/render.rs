@@ -136,6 +136,8 @@ pub struct View<'a> {
     /// it is currently on.
     pub status: Line<'static>,
     pub viewer: Option<&'a Viewer>,
+    /// Dims the open file's name, as the tree does.
+    pub ignored: bool,
     /// Where the divider was dragged to, if it was.
     pub split: Option<u16>,
     /// The tree is folded away and the file has the window.
@@ -278,14 +280,6 @@ pub fn draw(frame: &mut Frame, view: &View) {
         // With no tree beside it there is nothing for a border to separate,
         // and a border is one more thing a dragged selection would pick up.
         let framed = panes.tree.is_some();
-        // Read from the row each frame rather than remembered when the file
-        // was opened, so editing a `.gitignore` moves the header's color along
-        // with the tree's.
-        let ignored = view
-            .snapshot
-            .viewing
-            .and_then(|i| view.snapshot.rows.get(i))
-            .is_some_and(|row| row.ignored);
         super::viewer::draw(
             frame,
             area,
@@ -296,7 +290,7 @@ pub fn draw(frame: &mut Frame, view: &View) {
                 marks: view.marks,
                 wrap: view.wrap,
                 framed,
-                ignored,
+                ignored: view.ignored,
                 focused: view.reading,
             },
         );

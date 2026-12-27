@@ -3,6 +3,8 @@
 
 #![cfg(all(feature = "web", feature = "watch"))]
 
+mod spec;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,12 @@ use treex::state::{Command, Session};
 use treex::web::WebOptions;
 use treex::ScanOptions;
 
+/// On a free local port, whatever `opts` says.
 async fn spawn_with(session: Arc<Session>, opts: WebOptions) -> std::net::SocketAddr {
+    let opts = WebOptions {
+        addr: ([127, 0, 0, 1], 0).into(),
+        ..opts
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _ = treex::web::serve(session, opts, |bound| {
@@ -25,101 +32,83 @@ async fn spawn_with(session: Arc<Session>, opts: WebOptions) -> std::net::Socket
     rx.await.unwrap()
 }
 
+/// A session that sees what changes on disk, for as long as the second value
+/// is held.
+fn watched(at: &std::path::Path) -> (Arc<Session>, impl Sized) {
+    let session = Session::new(at, ScanOptions::default()).unwrap();
+    let watcher = treex::watch::watch(session.clone(), Duration::from_millis(50)).unwrap();
+    (session, watcher)
+}
+
+/// One open directory of `files` files.
+fn crowded(files: usize) -> (tempfile::TempDir, Arc<Session>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("deep")).unwrap();
+    for i in 0..files {
+        std::fs::write(dir.path().join(format!("deep/file-{i:04}.txt")), "x").unwrap();
+    }
+    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
+    session.apply(Command::ExpandDepth { depth: 2 });
+    (dir, session)
+}
+
 async fn spawn_server(session: Arc<Session>) -> String {
-    let opts = WebOptions {
-        addr: ([127, 0, 0, 1], 0).into(),
-        ..Default::default()
-    };
-    format!("ws://{}/ws", spawn_with(session, opts).await)
+    format!(
+        "ws://{}/ws",
+        spawn_with(session, WebOptions::default()).await
+    )
 }
 
-/// A bare HTTP/1.1 GET, so the guards on `/api/file` can be tested without
-/// pulling a client library in just for that.
+/// One bare HTTP/1.1 exchange, headers included, so the server's guards can be
+/// tested without pulling a client library in just for that.
+async fn exchange(addr: std::net::SocketAddr, line: &str, headers: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request =
+        format!("{line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n{body}");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+fn status_and_body(raw: &str) -> (u16, String) {
+    let status = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    let body = raw.split_once("\r\n\r\n").map(|(_, body)| body.to_string());
+    (status.unwrap_or(0), body.unwrap_or_default())
+}
+
+async fn http_get_raw(addr: std::net::SocketAddr, target: &str) -> String {
+    exchange(addr, &format!("GET {target}"), "", "").await
+}
+
 async fn http_get(addr: std::net::SocketAddr, target: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw).into_owned();
-
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    (status, body)
+    status_and_body(&http_get_raw(addr, target).await)
 }
 
-/// A bare HTTP/1.1 POST of a JSON body.
-async fn http_post(addr: std::net::SocketAddr, target: &str, body: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!(
-        "POST {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).await.unwrap();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    (status, body)
-}
-
-/// A POST whose whole response, headers included, comes back as text.
+/// A JSON body, with `extra` header lines.
 async fn http_post_raw(
     addr: std::net::SocketAddr,
     target: &str,
     body: &str,
-    accept_encoding: Option<&str>,
+    extra: &str,
 ) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let accept = accept_encoding
-        .map(|e| format!("Accept-Encoding: {e}\r\n"))
-        .unwrap_or_default();
-    let request = format!(
-        "POST {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
-         Content-Type: application/json\r\n{accept}Content-Length: {}\r\n\r\n{body}",
+    let headers = format!(
+        "Content-Type: application/json\r\n{extra}Content-Length: {}\r\n",
         body.len()
     );
-
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    String::from_utf8_lossy(&raw).into_owned()
+    exchange(addr, &format!("POST {target}"), &headers, body).await
 }
 
-/// The whole response, headers included.
-async fn http_get_raw(addr: std::net::SocketAddr, target: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn http_post(addr: std::net::SocketAddr, target: &str, body: &str) -> (u16, String) {
+    status_and_body(&http_post_raw(addr, target, body, "").await)
+}
 
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    String::from_utf8_lossy(&raw).into_owned()
+/// What the page asks for to show a file.
+async fn preview(addr: std::net::SocketAddr, path: std::path::PathBuf) -> (u16, String) {
+    let call = serde_json::json!({ "method": "preview", "path": path });
+    http_post(addr, "/rpc", &call.to_string()).await
 }
 
 type Client =
@@ -291,7 +280,7 @@ async fn view_of(url: &str) -> (Client, View) {
 }
 
 #[tokio::test]
-async fn a_command_from_one_browser_tab_reaches_another() {
+async fn web_two_tabs() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub/inner.txt"), "x").unwrap();
@@ -319,7 +308,7 @@ async fn a_command_from_one_browser_tab_reaches_another() {
 }
 
 #[tokio::test]
-async fn the_terminal_and_the_browser_share_one_selection() {
+async fn web_one_cursor() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "x").unwrap();
     std::fs::write(dir.path().join("b.txt"), "x").unwrap();
@@ -336,11 +325,9 @@ async fn the_terminal_and_the_browser_share_one_selection() {
 }
 
 #[tokio::test]
-async fn files_appearing_on_disk_reach_the_browser_unprompted() {
+async fn tree_watched() {
     let dir = tempfile::tempdir().unwrap();
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let _watcher = treex::watch::watch(session.clone(), Duration::from_millis(50)).unwrap();
-
+    let (session, _watcher) = watched(dir.path());
     let url = spawn_server(session.clone()).await;
     let (mut browser, mut view) = view_of(&url).await;
 
@@ -361,12 +348,11 @@ async fn files_appearing_on_disk_reach_the_browser_unprompted() {
 /// A view holds its own copy of the open file, so the only way it learns the
 /// copy is stale is the session saying so.
 #[tokio::test]
-async fn writing_the_open_file_tells_the_browser_to_read_it_again() {
+async fn files_edited() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("open.txt"), "one").unwrap();
     std::fs::write(dir.path().join("other.txt"), "x").unwrap();
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let _watcher = treex::watch::watch(session.clone(), Duration::from_millis(50)).unwrap();
+    let (session, _watcher) = watched(dir.path());
     session.apply(Command::View {
         path: Some(session.root().join("open.txt")),
     });
@@ -404,6 +390,49 @@ async fn writing_the_open_file_tells_the_browser_to_read_it_again() {
         session.snapshot().viewing.is_some(),
         "still open after a save"
     );
+}
+
+/// A closed folder has no rows, so its file cannot be named by one.
+#[tokio::test]
+async fn tree_shown_in_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    std::fs::write(dir.path().join("a/one.txt"), "one").unwrap();
+    let (session, _watcher) = watched(dir.path());
+    let folder = session.root().join("a");
+    let file = folder.join("one.txt");
+    session.apply(Command::Expand {
+        path: folder.clone(),
+    });
+    session.apply(Command::Select { path: file.clone() });
+
+    let url = spawn_server(session.clone()).await;
+    let mut browser = connect(&url).await;
+    wait_for(&mut browser, |m| !m["viewing"].is_null()).await;
+
+    session.apply(Command::Collapse {
+        path: folder.clone(),
+    });
+    let shown = |m: &Value| m["away"]["path"].as_str() == file.to_str();
+    let closed = wait_for(&mut browser, |m| m["viewing"].is_null()).await;
+    assert!(shown(&closed), "{closed}");
+    assert_eq!(closed["away"]["name"], "one.txt");
+    assert_eq!(closed["selected"], 1, "the cursor is on the folder");
+
+    std::fs::write(&file, "two").unwrap();
+    let before = closed["edited"].as_u64().unwrap();
+    let edited = |m: &Value| m["edited"].as_u64().is_some_and(|e| e > before);
+    wait_for(&mut browser, |m| edited(m) && shown(m)).await;
+
+    session.apply(Command::ScrollView { line: 3 });
+    let scrolled = wait_for(&mut browser, |m| m["viewLine"] == 3).await;
+    assert!(shown(&scrolled), "{scrolled}");
+    let rows = session.snapshot().rows;
+    assert_eq!(rows.len(), 2, "scrolling opened the folder");
+
+    std::fs::remove_file(&file).unwrap();
+    let gone = |m: &Value| m["type"] != "alive" && m["viewing"].is_null() && m["away"].is_null();
+    wait_for(&mut browser, gone).await;
 }
 
 /// The page reads rows positionally and rebuilds every path from depth-first
@@ -470,12 +499,11 @@ async fn rows_are_positional_and_carry_no_path() {
 /// Only drawn directories are watched, so the watch for a subdirectory has to
 /// be registered at the moment it is expanded — not up front.
 #[tokio::test]
-async fn expanding_a_directory_starts_watching_it() {
+async fn tree_watched_when_open() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
 
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let _watcher = treex::watch::watch(session.clone(), Duration::from_millis(50)).unwrap();
+    let (session, _watcher) = watched(dir.path());
     let url = spawn_server(session.clone()).await;
     let (mut browser, mut view) = view_of(&url).await;
 
@@ -499,10 +527,8 @@ async fn expanding_a_directory_starts_watching_it() {
     wait_view(&mut browser, &mut view, |v| v.named("after.txt").is_some()).await;
 }
 
-/// `/api/file` serves contents, so its authorization has to be airtight: the
-/// server may well be bound to 0.0.0.0 with no other gate in front of it.
 #[tokio::test]
-async fn file_contents_are_served_only_for_files_in_the_tree() {
+async fn web_only_shown() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("shut")).unwrap();
     std::fs::write(dir.path().join("shut/hidden-away.txt"), "secret").unwrap();
@@ -510,46 +536,21 @@ async fn file_contents_are_served_only_for_files_in_the_tree() {
 
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
     let root = session.root();
-    let addr = spawn_with(
-        session.clone(),
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session.clone(), WebOptions::default()).await;
 
-    let get = |p: std::path::PathBuf| async move {
-        let body = serde_json::json!({ "method": "preview", "path": p }).to_string();
-        http_post(addr, "/rpc", &body).await
-    };
+    for row in spec::table("web.only-shown") {
+        let asked = row.get("asked for");
+        // Joining an absolute path replaces the root, as the attack would.
+        let (status, body) = preview(addr, root.join(asked)).await;
+        assert_eq!(status, row.number::<u16>("=> status"), "{asked}");
+        assert_eq!(body.contains("hello"), status == 200, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+    }
 
-    let (status, body) = get(root.join("visible.txt")).await;
-    assert_eq!(status, 200);
-    assert!(body.contains("hello"), "{body}");
-
-    // Absolute path outside the root.
-    let (status, _) = get("/etc/passwd".into()).await;
-    assert_eq!(status, 404);
-
-    // Traversal back out of the root.
-    let (status, _) = get(root.join("../../../etc/passwd")).await;
-    assert_eq!(status, 404);
-
-    // A directory is not a file.
-    let (status, _) = get(root.join("shut")).await;
-    assert_eq!(status, 404);
-
-    // Inside a directory nobody has expanded, so it is not in the tree at all.
-    let (status, body) = get(root.join("shut/hidden-away.txt")).await;
-    assert_eq!(status, 404);
-    assert!(!body.contains("secret"), "{body}");
-
-    // ...and it becomes readable exactly when it becomes visible.
     session.apply(Command::Expand {
         path: root.join("shut"),
     });
-    let (status, body) = get(root.join("shut/hidden-away.txt")).await;
+    let (status, body) = preview(addr, root.join("shut/hidden-away.txt")).await;
     assert_eq!(status, 200);
     assert!(body.contains("secret"), "{body}");
 }
@@ -564,15 +565,13 @@ async fn an_oversized_file_reports_the_limit_instead_of_its_contents() {
     let addr = spawn_with(
         session,
         WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
             preview: Some(treex::PreviewOptions { max_bytes: 1024 }),
             ..Default::default()
         },
     )
     .await;
 
-    let call = serde_json::json!({ "method": "preview", "path": root.join("big.txt") });
-    let (status, body) = http_post(addr, "/rpc", &call.to_string()).await;
+    let (status, body) = preview(addr, root.join("big.txt")).await;
     assert_eq!(status, 200);
     assert!(body.contains("tooLarge"), "{body}");
     assert!(
@@ -584,7 +583,7 @@ async fn an_oversized_file_reports_the_limit_instead_of_its_contents() {
 /// Coloring rides along with the file rather than being a second request, and
 /// the runs are counted in the units the browser slices strings in.
 #[tokio::test]
-async fn coloring_is_sent_beside_the_file() {
+async fn files_color_beside() {
     if !treex::highlight::available() {
         return; // no bat on this machine
     }
@@ -595,17 +594,9 @@ async fn coloring_is_sent_beside_the_file() {
 
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
     let root = session.root();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session, WebOptions::default()).await;
 
-    let call = serde_json::json!({ "method": "preview", "path": root.join("main.rs") });
-    let (status, body) = http_post(addr, "/rpc", &call.to_string()).await;
+    let (status, body) = preview(addr, root.join("main.rs")).await;
     assert_eq!(status, 200);
 
     let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -630,7 +621,7 @@ async fn coloring_is_sent_beside_the_file() {
 }
 
 #[tokio::test]
-async fn coloring_can_be_switched_off_on_its_own() {
+async fn files_color_off() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
 
@@ -639,15 +630,13 @@ async fn coloring_can_be_switched_off_on_its_own() {
     let addr = spawn_with(
         session,
         WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
             highlight: false,
             ..Default::default()
         },
     )
     .await;
 
-    let call = serde_json::json!({ "method": "preview", "path": root.join("main.rs") });
-    let (status, body) = http_post(addr, "/rpc", &call.to_string()).await;
+    let (status, body) = preview(addr, root.join("main.rs")).await;
     assert_eq!(status, 200);
     assert!(body.contains("fn main"), "{body}");
     assert!(
@@ -657,26 +646,22 @@ async fn coloring_can_be_switched_off_on_its_own() {
 }
 
 #[tokio::test]
-async fn previews_can_be_switched_off_entirely() {
+async fn web_no_contents() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
 
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let root = session.root();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            preview: None,
-            ..Default::default()
-        },
-    )
-    .await;
+    let file = session.root().join("a.txt");
+    let options = WebOptions {
+        preview: None,
+        ..Default::default()
+    };
+    let addr = spawn_with(session, options).await;
 
-    let call = serde_json::json!({ "method": "preview", "path": root.join("a.txt") });
-    let (status, body) = http_post(addr, "/rpc", &call.to_string()).await;
-    assert_eq!(status, 403);
-    assert!(!body.contains("hello"), "{body}");
+    for (status, body) in [preview(addr, file).await, http_get(addr, "/f/a.txt").await] {
+        assert_eq!(status, 403);
+        assert!(!body.contains("hello"), "{body}");
+    }
 }
 
 /// The dim bit rides in `packed` with the others, so a decoder that missed the
@@ -719,7 +704,7 @@ async fn what_git_ignores_arrives_dimmed() {
 /// Where a file is scrolled to is shared the same way the file itself is, and
 /// it travels on the cheap message rather than resending the tree.
 #[tokio::test]
-async fn both_sides_follow_one_scroll_position() {
+async fn web_one_scroll() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "many\nlines\nhere\n").unwrap();
     std::fs::write(dir.path().join("b.txt"), "other").unwrap();
@@ -836,7 +821,7 @@ async fn the_cursor_shows_files_and_a_directory_leaves_the_last_one_up() {
 /// A click in the browser is one step, not two: it reads the file and takes
 /// the cursor with it.
 #[tokio::test]
-async fn opening_from_the_browser_also_moves_the_cursor() {
+async fn web_open() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("a.txt"), "x").unwrap();
@@ -882,7 +867,7 @@ async fn opening_from_the_browser_also_moves_the_cursor() {
 /// Hiding dotfiles is shared state, not a per-view preference: `.` in the
 /// terminal and the button in the browser are the same switch.
 #[tokio::test]
-async fn either_side_can_hide_dotfiles_and_both_see_it() {
+async fn tree_dotfiles() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env"), "x").unwrap();
     std::fs::write(dir.path().join("visible.txt"), "x").unwrap();
@@ -923,14 +908,7 @@ async fn files_are_served_under_their_own_path() {
     std::fs::write(dir.path().join("pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
 
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session.clone(),
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session.clone(), WebOptions::default()).await;
 
     let (status, body) = http_get(addr, "/f/page.html").await;
     assert_eq!(status, 200);
@@ -973,77 +951,31 @@ async fn files_are_served_under_their_own_path() {
 }
 
 #[tokio::test]
-async fn no_preview_also_closes_the_static_route() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
-
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            preview: None,
-            ..Default::default()
-        },
-    )
-    .await;
-
-    let (status, body) = http_get(addr, "/f/a.txt").await;
-    assert_eq!(status, 403);
-    assert!(!body.contains("hello"), "{body}");
-}
-
-/// HTML and SVG execute scripts when opened as a top-level document. Served
-/// from treex's own origin they could drive the tree and read every visible
-/// file, so they are sandboxed. A video is not: the sandbox stops the
-/// browser's own player.
-#[tokio::test]
-async fn raw_responses_cannot_script_against_treex() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("evil.html"),
-        "<script>fetch('/api/tree')</script>",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("evil.svg"),
-        "<svg xmlns='http://www.w3.org/2000/svg'/>",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("clip.mp4"), b"\0\0\0\x18ftypmp42").unwrap();
-    std::fs::write(
-        dir.path().join("evil.txt"),
-        "<script>fetch('/api/tree')</script>",
-    )
-    .unwrap();
-
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
-
-    for target in ["/f/evil.html", "/f/evil.svg"] {
-        let raw = http_get_raw(addr, target).await;
-        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
-        let headers = raw.to_ascii_lowercase();
-        assert!(
+async fn web_sandbox() {
+    for row in spec::table("web.sandbox") {
+        let name = row.get("file");
+        let headers = served(name, "<script>fetch('/rpc')</script>").await;
+        assert_eq!(
             headers.contains("content-security-policy: sandbox"),
-            "{target} was served without a sandbox"
+            row.yes("=> sandboxed"),
+            "{name}: {headers}"
         );
-    }
-    for target in ["/f/clip.mp4", "/f/evil.txt"] {
-        let headers = http_get_raw(addr, target).await.to_ascii_lowercase();
-        assert!(!headers.contains("content-security-policy"), "{headers}");
         assert!(
             headers.contains("x-content-type-options: nosniff"),
-            "a text file must not be sniffed into HTML: {headers}"
+            "{name}: {headers}"
         );
     }
+}
+
+/// The lowercase answer to asking for a file of that name under `/f/`.
+async fn served(name: &str, content: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), content).unwrap();
+    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
+    let addr = spawn_with(session, WebOptions::default()).await;
+    let raw = http_get_raw(addr, &format!("/f/{name}")).await;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    raw.to_lowercase()
 }
 
 /// The content decides the type when it is media, whatever the name says;
@@ -1063,14 +995,7 @@ async fn media_is_served_as_what_it_is() {
     .unwrap();
     std::fs::write(dir.path().join("app.ts"), "export const x: number = 1;\n").unwrap();
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session, WebOptions::default()).await;
 
     for (target, want) in [
         ("/f/clip.dat", "content-type: video/mp4"),
@@ -1085,29 +1010,13 @@ async fn media_is_served_as_what_it_is() {
 /// What a video element sends to seek, and Safari before it plays at all.
 #[tokio::test]
 async fn a_range_request_gets_just_that_range() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("clip.mp4"), b"0123456789").unwrap();
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session, WebOptions::default()).await;
 
     let get = |range: &'static str| async move {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!(
-            "GET /f/clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: {range}\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
-        String::from_utf8_lossy(&raw).into_owned()
+        exchange(addr, "GET /f/clip.mp4", &format!("Range: {range}\r\n"), "").await
     };
 
     let raw = get("bytes=3-5").await;
@@ -1131,58 +1040,13 @@ async fn a_range_request_gets_just_that_range() {
     );
 }
 
-/// Extensions the browser can do something better than plain text with.
 #[tokio::test]
-async fn structured_text_gets_its_own_content_type() {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, body) in [
-        ("a.json", "{}"),
-        ("a.yaml", "k: v"),
-        ("a.yml", "k: v"),
-        ("a.csv", "a,b"),
-        ("a.xml", "<x/>"),
-        ("a.css", "b{}"),
-        ("a.js", "1"),
-        ("a.rs", "fn main() {}"),
-        ("a.toml", "k = 1"),
-        ("a.md", "# hi"),
-        ("noext", "hello"),
-    ] {
-        std::fs::write(dir.path().join(name), body).unwrap();
-    }
-
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
-
-    for (name, expected) in [
-        ("a.json", "application/json"),
-        ("a.yaml", "application/yaml"),
-        ("a.yml", "application/yaml"),
-        ("a.csv", "text/csv; charset=utf-8"),
-        ("a.xml", "application/xml"),
-        ("a.css", "text/css; charset=utf-8"),
-        ("a.js", "text/javascript; charset=utf-8"),
-        ("a.md", "text/markdown; charset=utf-8"),
-        ("a.toml", "application/toml"),
-        // No registered type exists for these, so plain text is the accurate
-        // answer, not a cop-out.
-        ("a.rs", "text/plain; charset=utf-8"),
-        ("noext", "text/plain; charset=utf-8"),
-    ] {
-        let raw = http_get_raw(addr, &format!("/f/{name}"))
-            .await
-            .to_lowercase();
-        assert!(
-            raw.contains(&format!("content-type: {expected}")),
-            "{name} was not served as {expected}"
-        );
+async fn web_content_type() {
+    for row in spec::table("web.content-type") {
+        let name = row.get("file");
+        let headers = served(name, "x").await;
+        let expected = format!("content-type: {}\r\n", row.get("=> content type"));
+        assert!(headers.contains(&expected), "{name}: {headers}");
     }
 }
 
@@ -1190,15 +1054,8 @@ async fn structured_text_gets_its_own_content_type() {
 /// snapshot runs to hundreds of kilobytes, and a keypress that resends it is
 /// unusable over a phone connection — which is the case this project exists for.
 #[tokio::test]
-async fn a_cursor_move_does_not_resend_the_tree() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("deep")).unwrap();
-    for i in 0..300 {
-        std::fs::write(dir.path().join(format!("deep/file-{i:04}.txt")), "x").unwrap();
-    }
-
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    session.apply(Command::ExpandDepth { depth: 2 });
+async fn web_cursor_message() {
+    let (_dir, session) = crowded(300);
     let url = spawn_server(session.clone()).await;
     let mut browser = connect(&url).await;
 
@@ -1232,15 +1089,8 @@ async fn a_cursor_move_does_not_resend_the_tree() {
 /// tungstenite has no permessage-deflate, so compression is done a layer up:
 /// large snapshots go out deflated in a binary frame, small ones as text.
 #[tokio::test]
-async fn large_snapshots_are_compressed_and_small_ones_are_not() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("deep")).unwrap();
-    for i in 0..400 {
-        std::fs::write(dir.path().join(format!("deep/file-{i:04}.txt")), "x").unwrap();
-    }
-
-    let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
-    session.apply(Command::ExpandDepth { depth: 2 });
+async fn web_compressed() {
+    let (_dir, session) = crowded(400);
     let url = spawn_server(session.clone()).await;
     let mut client = connect(&url).await;
 
@@ -1291,28 +1141,27 @@ async fn large_previews_are_gzipped_when_the_caller_accepts_it() {
 
     let session = Session::new(dir.path(), ScanOptions::default()).unwrap();
     let root = session.root();
-    let addr = spawn_with(
-        session,
-        WebOptions {
-            addr: ([127, 0, 0, 1], 0).into(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let addr = spawn_with(session, WebOptions::default()).await;
 
     let call =
         |name: &str| serde_json::json!({"method": "preview", "path": root.join(name)}).to_string();
 
-    let plain = http_post_raw(addr, "/rpc", &call("big.txt"), None).await;
+    let plain = http_post_raw(addr, "/rpc", &call("big.txt"), "").await;
     assert!(!plain.to_lowercase().contains("content-encoding"));
 
-    let packed = http_post_raw(addr, "/rpc", &call("big.txt"), Some("gzip")).await;
+    let packed = http_post_raw(addr, "/rpc", &call("big.txt"), "Accept-Encoding: gzip\r\n").await;
     assert!(
         packed.to_lowercase().contains("content-encoding: gzip"),
         "a large preview was not compressed"
     );
 
     // Below the threshold it is not worth the bytes it would add.
-    let small = http_post_raw(addr, "/rpc", &call("small.txt"), Some("gzip")).await;
+    let small = http_post_raw(
+        addr,
+        "/rpc",
+        &call("small.txt"),
+        "Accept-Encoding: gzip\r\n",
+    )
+    .await;
     assert!(!small.to_lowercase().contains("content-encoding"));
 }

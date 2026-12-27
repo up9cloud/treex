@@ -94,6 +94,8 @@ pub struct Picture {
     mime: &'static str,
     /// The cells it was last asked to fit, whether or not that has come back.
     fit: Option<(u16, u16)>,
+    /// The zoom that was asked for with it.
+    fit_zoom: usize,
     art: Art,
     /// Its own width and height in pixels, which is what the zoom limits are
     /// worked out from. Unknown until the first drawing comes back.
@@ -109,7 +111,11 @@ pub struct Picture {
 
 enum Art {
     Waiting,
-    Drawn { text: Text, width: usize },
+    Drawn {
+        text: Text,
+        width: usize,
+        zoom: usize,
+    },
     Failed,
 }
 
@@ -130,8 +136,17 @@ impl Picture {
     /// Rows and columns of what is drawn, which is none while waiting.
     fn extent(&self) -> (usize, usize) {
         match &self.art {
-            Art::Drawn { text, width } => (text.lines.len(), *width),
+            Art::Drawn { text, width, .. } => (text.lines.len(), *width),
             _ => (0, 0),
+        }
+    }
+
+    /// The same for the current zoom, whose drawing may still be on its way.
+    fn wanted(&self) -> (usize, usize) {
+        let (rows, cols) = self.extent();
+        match self.art {
+            Art::Drawn { zoom, .. } => (rows * self.zoom / zoom, cols * self.zoom / zoom),
+            _ => (rows, cols),
         }
     }
 
@@ -193,7 +208,7 @@ impl Picture {
         if to == self.zoom {
             return;
         }
-        let (rows, cols) = self.extent();
+        let (rows, cols) = self.wanted();
         let keep = |at: usize, shown: u16, whole: usize| {
             let shown = shown as usize;
             let middle = match whole.checked_sub(shown) {
@@ -209,7 +224,7 @@ impl Picture {
 
     /// Moves what `view` shows, as far as the drawing goes.
     pub fn pan(&mut self, right: i64, down: i64, view: Rect) {
-        let (rows, cols) = self.extent();
+        let (rows, cols) = self.wanted();
         let shift = |at: usize, by: i64, shown: u16, whole: usize| {
             let last = whole.saturating_sub(shown as usize);
             (at.min(last) as i64 + by).clamp(0, last as i64) as usize
@@ -279,6 +294,7 @@ impl Viewer {
                     size: stamp.size,
                     mime,
                     fit: None,
+                    fit_zoom: FIT,
                     art: Art::Waiting,
                     pixels: None,
                     zoom: FIT,
@@ -318,6 +334,7 @@ impl Viewer {
             return None;
         }
         picture.fit = Some(fit);
+        picture.fit_zoom = picture.zoom;
         Some(fit)
     }
 
@@ -361,6 +378,7 @@ impl Viewer {
                         lossy: false,
                     },
                     width,
+                    zoom: picture.fit_zoom,
                 }
             }
             None => Art::Failed,
@@ -1044,24 +1062,34 @@ mod tests {
     }
 
     #[test]
-    fn a_line_breaks_by_cells_and_a_wide_character_is_not_split() {
-        let rows = breaks(Line::from(vec![Span::raw("abc"), Span::raw("defg")]), 3);
-        let rows: Vec<String> = rows.iter().map(row_text).collect();
-        assert_eq!(rows, ["abc", "def", "g"]);
+    fn terminal_wrap() {
+        for row in crate::spec::table("terminal.wrap") {
+            let rows = breaks(Line::raw(row.get("line")), row.number("width"));
+            let rows: Vec<String> = rows.iter().map(row_text).collect();
+            assert_eq!(rows.join("/"), row.get("=> rows"));
+        }
+    }
 
-        let rows = breaks(Line::raw("a漢字"), 4);
-        let rows: Vec<String> = rows.iter().map(row_text).collect();
-        assert_eq!(
-            rows,
-            ["a漢", "字"],
-            "the second one does not fit in one cell"
-        );
-
-        assert_eq!(
-            breaks(Line::default(), 5).len(),
-            1,
-            "an empty line is a row"
-        );
+    #[test]
+    fn terminal_wrap_complete() {
+        crate::spec::random(5000, |random| {
+            let mut piece = || -> String {
+                let letters = ['a', ' ', '漢', '，', 'é', '\u{301}', '🦀'];
+                (0..random.up_to(12))
+                    .map(|_| *random.pick(&letters))
+                    .collect()
+            };
+            let spans = vec![Span::raw(piece()), Span::raw(piece())];
+            let line = Line::from(spans);
+            let whole = row_text(&line);
+            let width = 2 + random.up_to(8);
+            let rows = breaks(line, width);
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{whole:?} in {width}"
+            );
+            assert_eq!(rows.iter().map(row_text).collect::<String>(), whole);
+        });
     }
 
     #[test]
@@ -1159,36 +1187,12 @@ mod tests {
     }
 
     #[test]
-    fn tabs_are_drawn_to_the_next_stop() {
-        let text = text("\tx\ty\n", Vec::new());
-        let line = line_spans(&text, &text.lines[0], &Theme::default(), false);
-        let drawn: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(drawn, "    x   y", "a raw tab draws as nothing in a cell");
-    }
-
-    /// What the marks are for: a tab and a space look identical without them,
-    /// and a stray carriage return looks like nothing at all.
-    #[test]
-    fn the_invisible_characters_can_be_made_visible() {
-        let text = text("\ta b\r\n  c\n", Vec::new());
-        let drawn = |i: usize| -> String {
-            line_spans(&text, &text.lines[i], &Theme::default(), true)
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect()
-        };
-        // The arrow takes the first cell of the stop and the rest stays blank,
-        // so nothing moves when the marks are turned on.
-        assert_eq!(drawn(0), "→   a·b␍␊");
-        assert_eq!(drawn(1), "··c␊");
-
-        let plain: String = line_spans(&text, &text.lines[0], &Theme::default(), false)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert_eq!(plain.chars().count(), drawn(0).chars().count() - 2);
+    fn terminal_marks() {
+        for row in crate::spec::table("terminal.marks") {
+            let text = text(&row.text("line"), Vec::new());
+            let drawn = line_spans(&text, &text.lines[0], &Theme::default(), row.yes("marks"));
+            assert_eq!(row_text(&drawn), row.get("=> drawn"));
+        }
     }
 
     #[test]
@@ -1245,9 +1249,11 @@ mod tests {
         Picture {
             size: 0,
             fit: None,
+            fit_zoom: FIT,
             art: Art::Drawn {
                 text: text(&content, Vec::new()),
                 width: cols,
+                zoom,
             },
             pixels: None,
             mime: "image/png",
@@ -1275,28 +1281,22 @@ mod tests {
     }
 
     #[test]
-    fn the_limits_come_from_the_picture_and_land_on_steps() {
-        let view = Rect::new(0, 0, 80, 24);
-        let mut p = picture(1, 1, FIT);
-
-        // 160×90 is 160×45 cells at its own size; fitted it is 80 wide, so
-        // 200% is every pixel.
-        p.pixels = Some((160, 90));
-        assert_eq!(p.limits(view), (20, 200));
-
-        // Twice as large and it takes twice the zoom — rounded up to a step,
-        // so the last one still shows every pixel.
-        p.pixels = Some((330, 180));
-        assert_eq!(p.limits(view).1, 500);
-
-        // Huge: capped by how much there is to draw, not by its pixels.
-        // Fitted it is 64×24 cells, and its own size would be 12500%.
-        p.pixels = Some((8000, 6000));
-        assert_eq!(p.limits(view).1, 2500);
-
-        // An icon already fills the pane past its own size.
-        p.pixels = Some((16, 16));
-        assert_eq!(p.limits(view).1, FIT);
+    fn terminal_zoom() {
+        let size = |cell: &str| -> (u32, u32) {
+            let (width, height) = cell.split_once('x').unwrap();
+            (width.parse().unwrap(), height.parse().unwrap())
+        };
+        for row in crate::spec::table("terminal.zoom") {
+            let (width, height) = size(row.get("pane"));
+            let mut picture = picture(1, 1, FIT);
+            picture.pixels = Some(size(row.get("picture")));
+            assert_eq!(
+                picture.limits(Rect::new(0, 0, width as u16, height as u16)),
+                (row.number("=> out to"), row.number("=> in to")),
+                "{}",
+                row.get("picture")
+            );
+        }
     }
 
     #[test]

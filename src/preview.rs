@@ -263,25 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn printable_formats_are_still_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, magic) in [
-            (
-                "a.pdf",
-                &b"%PDF-1.4 and then some perfectly readable ascii"[..],
-            ),
-            ("a.zip", &b"PK\x03\x04rest"[..]),
-        ] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, magic).unwrap();
-            assert!(
-                matches!(read(&path, &opts(1024), None), Preview::Binary { .. }),
-                "{name} was offered as text"
-            );
-        }
-    }
-
-    #[test]
     fn media_is_recognized_by_content_and_not_read() {
         let dir = tempfile::tempdir().unwrap();
         let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
@@ -298,17 +279,6 @@ mod tests {
         // A RIFF that is none of WebP, WAV or AVI stays binary.
         let path = dir.path().join("c.ani");
         std::fs::write(&path, b"RIFF\0\0\0\0ACONanih").unwrap();
-        assert!(matches!(
-            read(&path, &opts(1024), None),
-            Preview::Binary { .. }
-        ));
-    }
-
-    #[test]
-    fn nul_bytes_mean_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.bin");
-        std::fs::write(&path, [0x7f, b'E', b'L', b'F', 0, 0, 0]).unwrap();
         assert!(matches!(
             read(&path, &opts(1024), None),
             Preview::Binary { .. }
@@ -367,16 +337,33 @@ mod tests {
     }
 
     #[test]
-    fn sizes_parse_with_and_without_suffixes() {
-        assert_eq!(parse_size("4096"), Ok(4096));
-        assert_eq!(parse_size("1m"), Ok(1024 * 1024));
-        assert_eq!(parse_size("1M"), Ok(1024 * 1024));
-        assert_eq!(parse_size("512k"), Ok(512 * 1024));
-        assert_eq!(parse_size("2MiB"), Ok(2 * 1024 * 1024));
-        assert_eq!(parse_size("3gb"), Ok(3 * 1024 * 1024 * 1024));
-        assert!(parse_size("0").is_err(), "zero refuses every file");
-        assert!(parse_size("").is_err());
-        assert!(parse_size("1x").is_err());
-        assert!(parse_size("abc").is_err());
+    fn cli_size() {
+        for row in crate::spec::table("cli.size") {
+            let written = row.get("written");
+            assert_eq!(
+                parse_size(written).ok(),
+                row.maybe("=> bytes"),
+                "{written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        // The name says otherwise on purpose.
+        let path = dir.path().join("a.jpg");
+        for row in crate::spec::table("files.kind") {
+            std::fs::write(&path, row.bytes("content")).unwrap();
+            let shown = match read(&path, &opts(row.number("size limit")), None) {
+                Preview::Ok { lossy: false, .. } => "text",
+                Preview::Ok { lossy: true, .. } => "text with replaced characters",
+                Preview::Binary { .. } => "binary",
+                Preview::TooLarge { .. } => "too large",
+                Preview::Media { mime, .. } => mime,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(shown, row.get("=> shown as"), "{}", row.get("content"));
+        }
     }
 }

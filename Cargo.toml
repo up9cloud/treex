@@ -8,7 +8,7 @@ repository = "https://github.com/up9cloud/treex"
 license = "MIT"
 keywords = ["tree", "tui", "filesystem", "ratatui", "explorer"]
 categories = ["command-line-utilities", "filesystem"]
-exclude = ["/.github", "/.claude", "/tool", "/Makefile", "/CONTRIBUTING.md", "/assets/samples"]
+exclude = ["/.github", "/.claude", "/tool", "/Makefile", "/deny.toml", "/CONTRIBUTING.md", "/assets/samples"]
 
 [features]
 default = ["tui", "watch", "web"]

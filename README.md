@@ -69,7 +69,8 @@ treex --no-git-ignore                       # do not dim what git ignores
 | left click | show a file; on a directory, toggle it |
 | drag the divider | change how the two panes share the screen |
 | `g` `G` | top / bottom — or `⇈` `⇊` on the file's right border |
-| `PgUp` `PgDn` / `Ctrl-u` `Ctrl-d` | a screenful either way — or `▲` `▼` on the file's right border |
+| `PgUp` `PgDn` | a screenful up or down — or `▲` `▼` on the file's right border |
+| `Ctrl-u` `Ctrl-d` | half a screenful up or down |
 | `2` `3` `E` | expand to 2, 3, all levels |
 | `z` | collapse all |
 | `r` | refresh |
@@ -188,7 +189,7 @@ Two things worth knowing:
 | `watch` | yes | reacts to filesystem changes, watching only the directories you have expanded |
 | `web` | yes | the HTTP server and the browser page |
 
-All three are on by default — a stock `cargo install treex` is about 1.4 MB and has everything. The switches are there for library users, who can take `default-features = false` and get the model on its own.
+All three are on by default — a stock `cargo install treex` is about 1.5 MB and has everything. The switches are there for library users, who can take `default-features = false` and get the model on its own.
 
 A directory contributes at most 5,000 entries to the tree; the rest are reported as `… N more` on the directory's own line. Nobody scrolls a hundred thousand rows, and offering to would cost every view dearly. The browser renders only the rows on screen, so scrolling a large tree stays cheap, and anything large is deflated before it leaves — this repo fully expanded is 64 KB on the wire and a keypress is 59 bytes.
 

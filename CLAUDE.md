@@ -3,6 +3,7 @@
 One crate, features `tui` / `watch` / `web`. Not a workspace.
 
 - **`docs/DECISIONS.md` is the design rationale.** Read the relevant entries before changing the wire protocol, the tree model, the watcher, or the page's rendering. Several record something built two or three times already.
+- **`docs/spec/` is what treex has to do**, one ID per requirement, with a test of the same name. A change in behavior starts there and needs the owner's approval.
 - Layout, checks and release policy: `CONTRIBUTING.md`. CLI and features: `README.md`. Library API: rustdoc in `src/lib.rs`, as runnable doctests.
 
 Things that will bite before you reach the rationale for them:
@@ -16,5 +17,5 @@ Things that will bite before you reach the rationale for them:
 - **A view records the scroll line it landed on, not the one it was told.** Both panes clamp a shared line to their own height, and reporting the clamped landing back as a scroll makes the two views drag each other. See the `view_line` entry in `docs/DECISIONS.md` before touching the sync.
 - **Coloring is a server-side job for both views.** The TUI and the browser draw the same runs; there is no highlighter in `index.html`.
 - **Three places have to agree on the heartbeat**: `HEARTBEAT` in `web/mod.rs`, `SILENCE` in `index.html`, and the wait in `page-test.mjs`.
-- **Every path in the repository must be checkable-out on Windows.** `tool/check-filenames.mjs` enforces it in `check` and `make lint`.
+- **Every path in the repository must be checkable-out on Windows.** `tool/check-filenames.mjs` enforces it in `make gate`.
 - Views address nodes by path, never `NodeId` — ids are recycled.

@@ -229,6 +229,19 @@ try {
   await sleep(400);
   check(!rows().some((r) => r.includes("inner.txt")), "clicking again collapses it");
 
+  // A file stays up when its folder closes, though it has no row any more.
+  rowFor("alpha").onclick();
+  await sleep(400);
+  rowFor("inner.txt").onclick();
+  await sleep(400);
+  rowFor("alpha").onclick();
+  await sleep(600);
+  check(!rowFor("inner.txt") && !ids.viewer.hidden && ids.vname.textContent === "inner.txt",
+        "closing its folder leaves a file open", ids.vname.textContent);
+  ids.vclose.onclick();
+  await sleep(400);
+  check(ids.viewer.hidden, "and it can still be closed");
+
   // What git ignores is dimmed, never hidden — and the kind still decodes,
   // which is the half a mis-shifted `packed` would break.
   check(rowFor("blob.bin").className.includes("ignored"),
@@ -258,7 +271,6 @@ try {
         `${beforeSel} -> ${afterSel}`);
   // scrollIntoView cannot be used any more: the target row may not exist yet.
   // Reveal works from the index, so check the arithmetic instead.
-  const rowH = ids.spacer.children[0].offsetHeight || 22;
   for (let i = 0; i < 40; i++) ws0.send(JSON.stringify({ type: "moveSelection", delta: 1 }));
   await sleep(700);
   const sel = ids.spacer.children.findIndex((e) => e.className.includes("sel"));

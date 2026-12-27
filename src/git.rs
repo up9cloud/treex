@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tracked_file_is_not_ignored_however_it_is_spelled() {
+    fn tree_tracked() {
         let Some(dir) = repo() else { return };
         let set = ignored(dir.path(), &names(&["tracked.tmp", "junk.tmp"]));
         assert!(has(&set, "junk.tmp"));

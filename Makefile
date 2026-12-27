@@ -29,7 +29,7 @@ ifeq ($(WATCH),0)
   ARGS += --no-watch
 endif
 
-.PHONY: help dev dev2 print watch test page-test names windows lint fmt check-all doc release install clean
+.PHONY: help dev dev2 print watch tools hooks gate spec limits deps browser-test iphone-test test page-test names windows fmt check-all doc release install clean
 
 help:
 	@grep -E '^[a-z][a-z0-9-]*:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t14
@@ -55,6 +55,24 @@ print: ## Print the tree and exit
 watch: ## Rebuild and relaunch on change (cargo install bacon)
 	bacon run -- $(FEATURES) -- $(ARGS)
 
+tools: ## Install the checkers `make gate` needs into .tools/
+	tool/install-tools.sh
+
+hooks: tools ## Run the gate on every commit of this checkout
+	git config core.hooksPath tool/hooks
+
+gate: ## Every quick check, all at once: what the commit hook and CI run
+	node tool/gate.mjs
+
+spec: ## Every requirement of docs/spec, and how it is checked
+	node tool/spec.mjs
+
+limits: ## Speed, memory and size against the best so far (Linux)
+	node tool/limits.mjs
+
+deps: ## Known vulnerabilities and licenses of the dependencies
+	.tools/cargo-deny check
+
 test: ## Run every test
 	$(CARGO) test --all-features
 
@@ -62,17 +80,22 @@ page-test: ## Drive the real web page against a real server (needs node)
 	$(CARGO) build --all-features --quiet
 	node tool/page-test.mjs
 
+browser-test: ## The page in Chromium and on a phone's screen, with an accessibility check (Linux, macOS)
+	npm install --no-save --no-audit --no-fund playwright@1.61.0 @axe-core/playwright@4.14.1
+	npx playwright install chromium webkit
+	$(CARGO) build --all-features --quiet
+	node tool/browser-test.mjs
+
+iphone-test: ## A video in Safari in the iPhone simulator (a Mac with Xcode)
+	$(CARGO) build --all-features --quiet
+	node tool/iphone-test.mjs
+
 names: ## Check every path can be checked out on Windows
 	node tool/check-filenames.mjs
 
 windows: ## Type-check for Windows without leaving this machine
 	rustup target add x86_64-pc-windows-msvc
 	$(CARGO) check --all-features --all-targets --target x86_64-pc-windows-msvc
-
-lint: ## What CI's lint job runs
-	$(CARGO) fmt --all --check
-	RUSTFLAGS="-D warnings" $(CARGO) clippy --all-features --all-targets
-	node tool/check-filenames.mjs
 
 # Every feature is advertised as optional, so each has to build alone.
 check-all: ## Build each feature combination, as CI does

@@ -102,6 +102,9 @@ pub mod highlight;
 pub mod media;
 pub mod preview;
 pub mod scan;
+#[cfg(test)]
+#[path = "../tests/spec/mod.rs"]
+mod spec;
 pub mod state;
 pub mod tree;
 

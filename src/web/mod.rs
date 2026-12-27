@@ -17,7 +17,7 @@ pub mod http;
 
 use crate::highlight::Run;
 use crate::preview::{Preview, PreviewOptions};
-use crate::state::{Command, Session};
+use crate::state::{Command, OpenFile, Session};
 
 /// Chosen to be memorable and well clear of anything else that squats on a
 /// developer machine.
@@ -126,6 +126,8 @@ enum ServerMsg<'a> {
     Snapshot {
         #[serde(flatten)]
         snapshot: &'a crate::state::Snapshot,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        away: Option<OpenFile>,
         /// Byte limit for file previews; absent when previews are off.
         preview_limit: Option<u64>,
         /// The build on this end of the socket.
@@ -136,6 +138,9 @@ enum ServerMsg<'a> {
     Cursor {
         #[serde(flatten)]
         cursor: crate::state::Cursor,
+        /// The file on display when `viewing` has no row to point at.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        away: Option<OpenFile>,
     },
     /// Nothing to report. A WebSocket ping would not do: browsers answer those
     /// without telling the page, so only a frame the script can see proves the
@@ -391,21 +396,20 @@ const HEARTBEAT: Duration = Duration::from_secs(10);
 /// expects. tungstenite has no permessage-deflate, so this is done a layer up —
 /// which also means only the messages worth it get compressed.
 fn deflate_raw(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write;
-
-    let mut encoder =
-        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(bytes)?;
-    encoder.finish()
+    read_all(flate2::read::DeflateEncoder::new(bytes, LEVEL))
 }
 
 /// gzip, for HTTP, where `deflate` means something browsers disagree about.
 fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write;
+    read_all(flate2::read::GzEncoder::new(bytes, LEVEL))
+}
 
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(bytes)?;
-    encoder.finish()
+const LEVEL: flate2::Compression = flate2::Compression::new(6);
+
+fn read_all(mut from: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    from.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Guessed from the extension, defaulting to plain text so source files render
@@ -687,11 +691,16 @@ async fn client(socket: WebSocketStream<tokio::net::TcpStream>, state: AppState)
                 // one is needed at all.
                 let cursor = session.cursor();
                 if cursor.revision != sent_revision {
+                    let away = match cursor.viewing {
+                        Some(_) => None,
+                        None => session.open_file(),
+                    };
                     let json = if cursor.shape == sent_shape {
-                        serde_json::to_string(&ServerMsg::Cursor { cursor })
+                        serde_json::to_string(&ServerMsg::Cursor { cursor, away })
                     } else {
                         serde_json::to_string(&ServerMsg::Snapshot {
                             snapshot: &session.snapshot(),
+                            away,
                             preview_limit: preview.map(|p| p.max_bytes),
                             version: VERSION,
                         })
@@ -756,7 +765,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_taken_port_steps_past_what_is_in_use() {
+    async fn cli_port_taken() {
         let held = bind(([127, 0, 0, 1], 0).into(), 1).await.unwrap();
         let taken = held.local_addr().unwrap();
 
@@ -776,17 +785,32 @@ mod tests {
     }
 
     #[test]
-    fn byte_ranges_are_read_the_way_a_video_element_sends_them() {
-        assert_eq!(byte_range("bytes=0-", 100), Range::Bytes(0, 99));
-        assert_eq!(byte_range("bytes=10-19", 100), Range::Bytes(10, 19));
-        assert_eq!(byte_range("bytes=90-500", 100), Range::Bytes(90, 99));
-        assert_eq!(byte_range("bytes=-10", 100), Range::Bytes(90, 99));
-        assert_eq!(byte_range("bytes=-500", 100), Range::Bytes(0, 99));
-        assert_eq!(byte_range("bytes=100-", 100), Range::Unsatisfiable);
-        assert_eq!(byte_range("bytes=0-", 0), Range::Unsatisfiable);
-        assert_eq!(byte_range("bytes=0-1,5-6", 100), Range::Ignored);
-        assert_eq!(byte_range("bytes=5-1", 100), Range::Ignored);
-        assert_eq!(byte_range("items=0-1", 100), Range::Ignored);
+    fn web_range() {
+        for row in crate::spec::table("web.range") {
+            let header = row.get("Range header");
+            let answer = match byte_range(header, row.number("file size")) {
+                Range::Bytes(first, last) => format!("{first} to {last}"),
+                Range::Unsatisfiable => "refused".into(),
+                Range::Ignored => "whole file".into(),
+            };
+            assert_eq!(answer, row.get("=> answer"), "{header}");
+        }
+    }
+
+    #[test]
+    fn web_range_inside() {
+        crate::spec::random(5000, |random| {
+            let size = random.up_to(20) as u64;
+            let mut end = || match random.up_to(9) {
+                0 => String::new(),
+                1 => u64::MAX.to_string(),
+                _ => random.up_to(25).to_string(),
+            };
+            let header = format!("bytes={}-{}", end(), end());
+            if let Range::Bytes(first, last) = byte_range(&header, size) {
+                assert!(first <= last && last < size, "{header} of {size}");
+            }
+        });
     }
 
     #[tokio::test]

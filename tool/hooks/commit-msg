@@ -1,0 +1,5 @@
+#!/bin/sh
+# merges and replayed commits were checked when they were written
+[ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && exit 0
+[ -d "$(git rev-parse --git-dir)/rebase-merge" ] && exit 0
+node tool/growth.mjs "$1" && exec node tool/limits.mjs --message "$1"

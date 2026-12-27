@@ -18,16 +18,35 @@ make help                             # every parameter and its current value
 ## Checks
 
 ```sh
+make hooks         # once per clone: installs the checkers, runs the gate on every commit
+make gate          # every quick check at once, about two seconds
+make spec          # every requirement, and how it is checked
+make limits        # speed, memory and size against the best so far
 make test          # the Rust suite
 make page-test     # drives the real browser page (needs node)
-make lint          # rustfmt, clippy and the filename check, as CI runs them
+make browser-test  # the same page in Chromium and on a phone's screen, with an accessibility check
+make iphone-test   # a video in Safari in the iPhone simulator (a Mac with Xcode)
+make deps          # known vulnerabilities and licenses of the dependencies
 make check-all     # every feature combination compiles on its own
 make windows       # type-check for Windows without pushing to find out
 ```
 
-All four run in CI (`.github/workflows/main.yml` — one workflow, with the release jobs gated on `github.ref_type == 'tag'` so a tag cannot skip them). `make check-all` is not busywork: each feature is advertised as optional, so each has to build alone, and it has caught the binary failing to compile without `web` more than once.
+All but `make limits` run in CI (`.github/workflows/main.yml` — one workflow, with the release jobs gated on `github.ref_type == 'tag'` so a tag cannot skip them). `make check-all` is not busywork: each feature is advertised as optional, so each has to build alone, and it has caught the binary failing to compile without `web` more than once.
 
-Coloring needs `bat` on the machine, and the dimming tests need `git`. The tests that use it return early without one rather than failing, so a box with no `bat` still runs green — and proves less. Install `bat` before trusting a green run on anything about colors.
+Coloring needs `bat` on the machine, and the dimming tests need `git`. The tests that use it return early without one rather than failing, so a box with no `bat` still runs green — and proves less. Install `bat` before trusting a green run on anything about colors. The same goes for `tests/screen.rs`, which needs `tmux` and `chafa`: it runs treex in a real terminal, clicks in it and reads the screen.
+
+### `make gate`
+
+`tool/gate.mjs` lists what it runs. Some of its rules are about the code rather than a tool:
+
+- **Behavior is in [the spec](docs/spec/README.md) first**, and every requirement there has a test. Change the spec, see its test fail, then change the code.
+- **No duplicated code.**
+- **No function over 100 lines.**
+- **A commit that adds lines of code says why**, in a `Growth: <why>` line of its message. First look for what can be shared or deleted, but never save lines by making the code harder to read.
+
+### `make limits`
+
+Speed, memory and size are compared with the best result so far; the rules are in [the spec](docs/spec/limits.md). A commit that touches the program does it by itself, which takes about twenty seconds. It needs Linux with `perf`.
 
 ### `make page-test`
 
@@ -57,7 +76,7 @@ Three things are easy to break without noticing:
 
 - **Filesystem events are not equally prompt across platforms.** macOS uses FSEvents, where registering a watch restarts the stream; a test that writes a file the instant a directory is watched is testing the platform, not treex.
 - **Anything unix-only needs `#[cfg(unix)]`, tests included.** `std::os::unix::fs::symlink` in a test is a compile error on Windows, not a skipped test. `make windows` catches that here rather than three CI minutes later.
-- **A filename Windows cannot represent breaks `git clone` for every Windows user**, and it fails during checkout with nothing useful to point at. `make lint` runs `tool/check-filenames.mjs`; a sample file called `hash#and?query.txt` is how we found out.
+- **A filename Windows cannot represent breaks `git clone` for every Windows user**, and it fails during checkout with nothing useful to point at. `make gate` runs `tool/check-filenames.mjs`; a sample file called `hash#and?query.txt` is how we found out.
 - **Paths from `Tree` are canonical, and the path you opened it with may not be.** On macOS a temporary directory under `/var` resolves to `/private/var`, so looking a node up by the path you passed to `Tree::new` finds nothing — while passing on Linux. Use `root_path()`.
 
 - **`render.rs` and `hit.rs` share `INDENT` and `TWISTIE_WIDTH`.** They are how a screen column becomes a tree node. Change one without the other and clicks land on the wrong row, silently.
@@ -83,9 +102,9 @@ At `0.x` a breaking change bumps the minor and everything else, features include
 
 Build it (`make dev2`) and go through these by hand:
 
-- **The terminal, in a real one and inside tmux** (`set -g mouse on`): clicking rows and twisties, dragging the divider, the wheel over each pane, the four scroll buttons on the file's right border and that they dim at either end, every footer switch. The keys `b` `#` `,` `w` `m` `c`, and a selection after `c`.
-- **The file pane**: a long line wraps and unwraps with `w`; a file written while it is open shows the new contents in both views; with `chafa` installed, a picture draws and zooms.
-- **The web view from an actual phone**: open a file, scroll it, and check the terminal follows; play a video, in Safari too.
+- **The terminal you use yourself**, since tests only see tmux: dragging the divider, the wheel over each pane, the four scroll buttons on the file's right border and that they dim at either end, every footer switch. The keys `b` `#` `,` `w` `m` `c`, and a selection after `c`.
+- **The file pane**: a long line wraps and unwraps with `w`; a file written while it is open shows the new contents in both views.
+- **The web view from an actual phone**: open a file, scroll it, and check the terminal follows.
 - **Any new character the terminal draws, on a Mac.** No macOS font has `⭱` `⭳`, so they were boxes there and nowhere else.
 
 ### Steps

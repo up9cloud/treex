@@ -1,0 +1,3 @@
+#!/bin/sh
+# measured after the gate: a busy machine would spoil the numbers
+node tool/gate.mjs --staged && exec node tool/limits.mjs --staged

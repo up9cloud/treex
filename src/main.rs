@@ -8,6 +8,10 @@ use anyhow::Result;
 use clap::Parser;
 use treex::{Command, ScanOptions, Session};
 
+#[cfg(test)]
+#[path = "../tests/spec/mod.rs"]
+mod spec;
+
 const DEFAULT_WEB_ADDR: &str = "127.0.0.1:11711";
 
 #[derive(Parser, Debug)]
@@ -284,21 +288,12 @@ mod tests {
     use super::parse_addr;
 
     #[test]
-    fn a_bare_port_means_loopback() {
-        assert_eq!(parse_addr("11711").unwrap().to_string(), "127.0.0.1:11711");
-        assert_eq!(parse_addr(":11711").unwrap().to_string(), "127.0.0.1:11711");
-    }
-
-    #[test]
-    fn a_host_and_port_is_taken_as_written() {
-        assert_eq!(
-            parse_addr("0.0.0.0:8080").unwrap().to_string(),
-            "0.0.0.0:8080"
-        );
-        assert_eq!(
-            parse_addr("127.0.0.1:9").unwrap().to_string(),
-            "127.0.0.1:9"
-        );
+    fn cli_address() {
+        for row in crate::spec::table("cli.address") {
+            let written = row.get("written");
+            let expected: Option<std::net::SocketAddr> = row.maybe("=> listens on");
+            assert_eq!(parse_addr(written).ok(), expected, "{written:?}");
+        }
     }
 
     #[test]
@@ -308,12 +303,5 @@ mod tests {
             11711,
             "localhost must resolve"
         );
-    }
-
-    #[test]
-    fn nonsense_is_reported_rather_than_guessed() {
-        for bad in ["", "not a port", "1.2.3.4", "99999", "host:notaport"] {
-            assert!(parse_addr(bad).is_err(), "{bad:?} was accepted");
-        }
     }
 }
