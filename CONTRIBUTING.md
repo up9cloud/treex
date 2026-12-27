@@ -35,6 +35,8 @@ All but `make limits` run in CI (`.github/workflows/main.yml` — one workflow, 
 
 Coloring needs `bat` on the machine, and the dimming tests need `git`. The tests that use it return early without one rather than failing, so a box with no `bat` still runs green — and proves less. Install `bat` before trusting a green run on anything about colors. The same goes for `tests/screen.rs`, which needs `tmux` and `chafa`: it runs treex in a real terminal, clicks in it and reads the screen.
 
+A failed job says why in its annotations, which the Actions API gives without a token: `/repos/up9cloud/treex/check-runs/<job id>/annotations`. Its log needs admin rights.
+
 ### `make gate`
 
 `tool/gate.mjs` lists what it runs. Some of its rules are about the code rather than a tool:
