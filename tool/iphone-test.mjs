@@ -47,7 +47,8 @@ async function plays(origin, udid) {
   const session = await open(udid);
   const run = (script) => command("POST", `${session}/execute/sync`, { script, args: [] });
   const until = async (what, script) => {
-    for (let i = 0; i < 100; i++) {
+    // A runner's simulator has taken over 10 seconds to seek.
+    for (let i = 0; i < 600; i++) {
       if (await run(`const video = document.querySelector("video"); return ${script}`)) return;
       await sleep(100);
     }

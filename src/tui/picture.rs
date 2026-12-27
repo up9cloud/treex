@@ -13,26 +13,37 @@ use std::sync::LazyLock;
 
 use crate::highlight::Run;
 
-static CHAFA: LazyLock<bool> = LazyLock::new(|| {
-    Command::new("chafa")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map(|out| out.status.success() && out.stdout.starts_with(b"Chafa "))
-        .unwrap_or(false)
+/// Newer ones ask the terminal what it can do and read the answer from
+/// `/dev/tty`, along with any key pressed meanwhile. Older ones do neither, and
+/// refuse the option that turns it off.
+const QUIET: &str = "--probe=off";
+
+/// The options this machine's `chafa` needs, `None` without one.
+static CHAFA: LazyLock<Option<&[&str]>> = LazyLock::new(|| {
+    let takes = |options: &&[&str]| {
+        Command::new("chafa")
+            .args(*options)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"Chafa "))
+    };
+    [&[QUIET][..], &[]].into_iter().find(takes)
 });
 
 pub fn available() -> bool {
-    *CHAFA
+    CHAFA.is_some()
 }
 
 /// The picture at `path`, fitted inside `width` × `height` cells with its
 /// proportions kept. `None` when there is no `chafa` or it could not read it.
 pub fn draw(path: &Path, width: u16, height: u16) -> Option<(String, Vec<Run>)> {
-    if !available() || width == 0 || height == 0 {
+    let options = (*CHAFA)?;
+    if width == 0 || height == 0 {
         return None;
     }
     let out = Command::new("chafa")
+        .args(options)
         .args([
             "--format=symbols",
             // Only ▀ and ▄: every font has them, and a cell is then exactly
