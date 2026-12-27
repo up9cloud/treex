@@ -3,7 +3,7 @@
 One crate, features `tui` / `watch` / `web`. Not a workspace.
 
 - **`docs/DECISIONS.md` is the design rationale.** Read the relevant entries before changing the wire protocol, the tree model, the watcher, or the page's rendering. Several record something built two or three times already.
-- **`docs/spec/` is what treex has to do**, one ID per requirement, with a test of the same name. A change in behavior starts there and needs the owner's approval.
+- **`docs/spec/` is what treex has to do**, one ID per requirement, with a test of the same name. A change in behavior starts there; changing an approved item needs the owner's approval.
 - Layout, checks and release policy: `CONTRIBUTING.md`. CLI and features: `README.md`. Library API: rustdoc in `src/lib.rs`, as runnable doctests.
 
 Things that will bite before you reach the rationale for them:
