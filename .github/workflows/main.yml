@@ -104,7 +104,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.features }}
+          key: ${{ strategy.job-index }} # the names have commas, which a key cannot
       - run: cargo check --no-default-features --features "${{ matrix.features }}"
 
   page:

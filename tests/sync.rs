@@ -359,8 +359,10 @@ async fn files_edited() {
 
     let url = spawn_server(session.clone()).await;
     let mut browser = connect(&url).await;
-    let first = wait_for(&mut browser, |s| s["type"] == "snapshot").await;
-    let before = first["edited"].as_u64().unwrap();
+    wait_for(&mut browser, |s| s["type"] == "snapshot").await;
+    // macOS also reports what was written just before the watch began.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = session.cursor().edited;
 
     // Reading it is an event too; re-reading on that would never stop.
     std::fs::read(dir.path().join("open.txt")).unwrap();
