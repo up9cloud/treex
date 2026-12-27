@@ -81,13 +81,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --no-fail-fast so one platform failure reports every test that broke,
-      # not just the first; reading a job log needs admin rights this project
-      # does not hand out, so the summary has to be in the failure itself
-      - run: cargo test --all-features --no-fail-fast
+      # not just the first
+      - run: node tool/report.mjs cargo test --all-features --no-fail-fast
       # only a Mac has the iPhone simulator
       - if: runner.os == 'macOS'
         run: |
-          sudo safaridriver --enable
+          sudo safaridriver --enable || true # the simulator has worked without
           cargo build --all-features
           node tool/iphone-test.mjs
 

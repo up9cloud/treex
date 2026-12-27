@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { baseline, compare, pageSize } from "./limits.mjs";
+import { report } from "./report.mjs";
 import { check as checkSpec } from "./spec.mjs";
 
 const NPM_BIN = ".tools/node_modules/.bin";
@@ -72,15 +73,4 @@ const checks = {
   "file names": plain("node", ["tool/check-filenames.mjs"]),
 };
 
-let failed = false;
-await Promise.all(
-  Object.entries(checks).map(async ([name, check]) => {
-    const problems = await check();
-    if (problems.length) failed = true;
-    const told = problems.join("\n").split("\n").filter((line) => !/\.\.\. ok$|Compiling|^\s*$/.test(line)).join("\n");
-    // Anyone can read an annotation; the log needs admin rights.
-    if (told && process.env.GITHUB_ACTIONS) console.log(`::error title=${name}::${told.slice(0, 4000).replace(/%/g, "%25").replace(/\n/g, "%0A")}`);
-    console.log(problems.length ? `FAIL ${name}\n${told.replace(/^/gm, "     ")}` : `ok   ${name}`);
-  }),
-);
-process.exitCode = failed ? 1 : 0;
+await Promise.all(Object.entries(checks).map(async ([name, check]) => report(name, await check())));

@@ -118,6 +118,7 @@ pub struct Snapshot {
     pub edited: u64,
 }
 
+#[cfg(any(feature = "tui", feature = "web"))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct OpenFile {
     #[serde(serialize_with = "as_path")]
@@ -126,6 +127,7 @@ pub(crate) struct OpenFile {
     pub ignored: bool,
 }
 
+#[cfg(any(feature = "tui", feature = "web"))]
 fn as_path<S: serde::Serializer>(path: &Arc<Path>, to: S) -> Result<S::Ok, S::Error> {
     path.as_ref().serialize(to)
 }
@@ -170,6 +172,7 @@ impl Session {
     }
 
     /// The file on display, which is in no row while its folder is closed.
+    #[cfg(any(feature = "tui", feature = "web"))]
     pub(crate) fn open_file(&self) -> Option<OpenFile> {
         let tree = self.tree.lock().unwrap();
         let path = tree.viewing.clone()?;

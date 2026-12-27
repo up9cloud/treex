@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { report } from "./report.mjs";
 
 /** `fill` puts the files in the folder; `use` gets the address. */
 export async function serve(fill, use) {
@@ -24,7 +25,5 @@ export async function serve(fill, use) {
 
 /** Runs the check of one requirement of docs/spec, which returns what is wrong. */
 export async function requirement(id, check) {
-  const problems = await check().catch((e) => [e.message.split("\n").slice(0, 4).join(" ")]);
-  console.log(problems.length ? `FAIL ${id}\n     ${problems.join("\n     ")}` : `ok   ${id}`);
-  if (problems.length) process.exitCode = 1;
+  report(id, await check().catch((e) => [e.message.split("\n").slice(0, 4).join(" ")]));
 }
