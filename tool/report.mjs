@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const NOISE = /\.\.\. ok$|Compiling|^\s*$/;
+const NOISE = /\.\.\. ok$|Compiling|Download|Running|^\s*$/;
 
 export function report(name, problems) {
   if (!problems.length) return console.log(`ok   ${name}`);

@@ -1,7 +1,7 @@
 // A video in Safari in the iPhone simulator, which only a Mac with Xcode has.
 // From another machine: DRIVER is a safaridriver tunneled here, and PORT one that
 // is tunneled back.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { requirement, serve } from "./serve.mjs";
@@ -17,9 +17,21 @@ async function command(method, path, body) {
   return value;
 }
 
-/** The first start of a simulator can outlast the driver's patience. */
-async function open() {
-  const alwaysMatch = { browserName: "Safari", platformName: "iOS", "safari:useSimulator": true, "safari:deviceType": "iPhone" };
+/** Starts an iPhone and waits for it: the driver gives up long before a first start is done. */
+function boot() {
+  const simctl = (...args) => execFileSync("xcrun", ["simctl", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const phones = Object.entries(JSON.parse(simctl("list", "devices", "available", "-j")).devices)
+    .filter(([runtime]) => runtime.includes("iOS"))
+    .flatMap(([, devices]) => devices.filter(({ name }) => name.startsWith("iPhone")));
+  const phone = phones.find(({ state }) => state === "Booted") ?? phones.at(-1);
+  simctl("bootstatus", phone.udid, "-b");
+  simctl("launch", phone.udid, "com.apple.mobilesafari");
+  return { udid: phone.udid, stop: () => phone.state === "Booted" || simctl("shutdown", phone.udid) };
+}
+
+async function open(udid) {
+  const phone = udid ? { "safari:deviceUDID": udid } : { "safari:deviceType": "iPhone" };
+  const alwaysMatch = { browserName: "Safari", platformName: "iOS", "safari:useSimulator": true, ...phone };
   for (let left = 5; ; left--) {
     try {
       return `/session/${(await command("POST", "/session", { capabilities: { alwaysMatch } })).sessionId}`;
@@ -30,8 +42,8 @@ async function open() {
   }
 }
 
-async function plays(origin) {
-  const session = await open();
+async function plays(origin, udid) {
+  const session = await open(udid);
   const run = (script) => command("POST", `${session}/execute/sync`, { script, args: [] });
   const until = async (what, script) => {
     for (let i = 0; i < 100; i++) {
@@ -66,12 +78,14 @@ async function plays(origin) {
   }
 }
 
+const phone = process.env.DRIVER ? null : boot();
 const driver = process.env.DRIVER ? null : spawn("safaridriver", ["-p", new URL(DRIVER).port], { stdio: "inherit" });
 try {
   await serve(
     (dir) => fs.copyFileSync(CLIP, `${dir}/clip.mp4`),
-    (origin) => requirement("web.video-on-iphone", () => plays(origin)),
+    (origin) => requirement("web.video-on-iphone", () => plays(origin, phone?.udid)),
   );
 } finally {
   driver?.kill();
+  phone?.stop();
 }

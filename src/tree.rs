@@ -1250,8 +1250,8 @@ mod tests {
             }
             let cursor = tree.node(tree.selected).path.strip_prefix(&root).unwrap();
             let cursor = match cursor.to_str().unwrap() {
-                "" => "the root",
-                path => path,
+                "" => "the root".into(),
+                path => path.replace('\\', "/"),
             };
             assert_eq!(cursor, row.get("=> cursor on"), "{}", row.get("then"));
         }
