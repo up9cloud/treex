@@ -419,6 +419,8 @@ async fn tree_shown_in_closed() {
     assert_eq!(closed["away"]["name"], "one.txt");
     assert_eq!(closed["selected"], 1, "the cursor is on the folder");
 
+    // For the watch to establish, as in `tree_watched_when_open`.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     std::fs::write(&file, "two").unwrap();
     let before = closed["edited"].as_u64().unwrap();
     let edited = |m: &Value| m["edited"].as_u64().is_some_and(|e| e > before);
