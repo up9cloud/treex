@@ -136,8 +136,6 @@ pub struct View<'a> {
     /// it is currently on.
     pub status: Line<'static>,
     pub viewer: Option<&'a Viewer>,
-    /// Dims the open file's name, as the tree does.
-    pub ignored: bool,
     /// Where the divider was dragged to, if it was.
     pub split: Option<u16>,
     /// The tree is folded away and the file has the window.
@@ -290,7 +288,7 @@ pub fn draw(frame: &mut Frame, view: &View) {
                 marks: view.marks,
                 wrap: view.wrap,
                 framed,
-                ignored: view.ignored,
+                ignored: viewer.ignored,
                 focused: view.reading,
             },
         );

@@ -37,6 +37,8 @@ pub struct Viewer {
     /// shared: the session's position is a line, and every view can find one.
     pub row: usize,
     wrap: Option<Wrap>,
+    /// Dims the name, as the tree does.
+    pub(super) ignored: bool,
     /// The session's `edited` this copy was read for.
     pub edited: u64,
 }
@@ -257,6 +259,7 @@ impl Viewer {
             offset: 0,
             row: 0,
             wrap: None,
+            ignored: false,
             edited,
         }
     }

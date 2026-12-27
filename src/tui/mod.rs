@@ -163,8 +163,6 @@ struct App<'a> {
     /// and the next draw yanks it straight back to the cursor.
     revealed: Option<usize>,
     viewer: Option<Viewer>,
-    /// Whether git ignores the open file.
-    ignored: bool,
     focus: Focus,
     /// Where the divider was dragged to, and — while a drag is under way — how
     /// far the grab was from the edge, so the panes do not jump on the press.
@@ -201,7 +199,6 @@ impl<'a> App<'a> {
             offset: 0,
             revealed: None,
             viewer: None,
-            ignored: false,
             focus: Focus::Tree,
             split: None,
             grab: None,
@@ -218,7 +215,7 @@ impl<'a> App<'a> {
     /// focus, so that a deliberate Tab back to the tree survives a redraw.
     fn follow(&mut self, snapshot: &Snapshot) {
         let open = self.session.open_file();
-        self.ignored = open.as_ref().is_some_and(|file| file.ignored);
+        let ignored = open.as_ref().is_some_and(|file| file.ignored);
         match (open.map(|file| file.path), &mut self.viewer) {
             (Some(path), Some(showing)) if showing.path == path => {
                 // The old contents stay up until the new ones arrive.
@@ -236,6 +233,9 @@ impl<'a> App<'a> {
                 self.focus = Focus::Tree;
             }
             _ => {}
+        }
+        if let Some(showing) = &mut self.viewer {
+            showing.ignored = ignored;
         }
     }
 
@@ -337,7 +337,6 @@ impl<'a> App<'a> {
             theme: &self.theme,
             status: layout.status.clone(),
             viewer: self.viewer.as_ref(),
-            ignored: self.ignored,
             split: self.split,
             folded: self.display.folded,
             numbers: self.display.numbers,

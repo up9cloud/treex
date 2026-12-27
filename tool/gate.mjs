@@ -35,7 +35,7 @@ async function tests() {
     const found = await Promise.all(names.map((name) => run(name, [name === "tmux" ? "-V" : "--version"])));
     if (!found.some(({ ok }) => ok)) problems.push(`${names.join(" or ")} is not installed, so some tests prove nothing`);
   }
-  const { ok, stdout, stderr } = await run("cargo", ["test", "--all-features"]);
+  const { ok, stdout, stderr } = await run("cargo", ["test", "--all-features"], { CARGO_TERM_COLOR: "never" });
   if (!ok) return [...problems, `${stdout}\n${stderr}`.trim()];
   return [...problems, ...checkSpec(stdout).problems];
 }

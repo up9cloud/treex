@@ -38,7 +38,8 @@ impl Screen {
 
     fn tmux(&self, args: &[&str]) -> String {
         let out = Command::new("tmux")
-            .args(["-f", "/dev/null", "-S", &self.socket()])
+            // Without a UTF-8 locale, as in CI, it draws in ASCII.
+            .args(["-u", "-f", "/dev/null", "-S", &self.socket()])
             .args(args)
             .env_remove("TMUX")
             .output()
@@ -227,7 +228,7 @@ fn terminal_real_mouse() {
     let path = dir.path().to_str().unwrap();
     inner.tmux(&["split-window", "-h", "-l", "90", TREEX, path]);
     let socket = inner.socket();
-    let outer = Screen::of(&["env", "-u", "TMUX", "tmux", "-S", &socket, "attach"]);
+    let outer = Screen::of(&["env", "-u", "TMUX", "tmux", "-u", "-S", &socket, "attach"]);
     outer.shows("f019.txt");
     outer.settle();
     let (column, row) = outer.find("f000.txt");
@@ -310,14 +311,19 @@ fn terminal_real_picture() {
         let [a, b, c, d] = drawn(screen);
         Some([a?, b?, c?, d?])
     };
-    let fitted = screen.wait("four quarters", all);
-    let [red, green, blue, yellow] = fitted;
-    assert_eq!((green.x, green.y), (red.x + red.wide, red.y), "{fitted:?}");
-    assert_eq!((blue.x, yellow.x), (red.x, green.x), "{fitted:?}");
-    assert!(blue.y.abs_diff(red.y + red.high) <= 1, "{fitted:?}");
-    assert!(yellow.y.abs_diff(blue.y) <= 1, "{fitted:?}");
-    let (wide, high) = (red.wide + green.wide, red.high + blue.high);
-    assert!(wide.abs_diff(2 * high) <= 2, "{wide} by {high}");
+    let fitted = screen.wait("a square of four quarters", |screen| {
+        let now = all(screen)?;
+        let [red, green, blue, yellow] = now;
+        let (wide, high) = (red.wide + green.wide, red.high + blue.high);
+        let square = wide.abs_diff(2 * high) <= 2;
+        let across = green.x == red.x + red.wide && blue.x == red.x && yellow.x == green.x;
+        let down = green.y == red.y
+            && blue.y.abs_diff(red.y + red.high) <= 1
+            && yellow.y.abs_diff(blue.y) <= 1;
+        (square && across && down).then_some(now)
+    });
+    let [_, green, blue, _] = fitted;
+    screen.settle();
     let before = screen.colors();
 
     screen.key("Tab");
@@ -325,12 +331,15 @@ fn terminal_real_picture() {
         screen.key("+");
     }
     screen.shows("200%");
+    // The old drawing stays up until the new one is there.
+    screen.wait("a larger picture, still in the middle", |screen| {
+        let now = all(screen)?;
+        let cut_off = now[0].wide + now[1].wide > 85;
+        let off = (now[1].x.abs_diff(green.x), now[2].y.abs_diff(blue.y));
+        (cut_off && off.0 <= 2 && off.1 <= 1).then_some(())
+    });
     screen.settle();
     let zoomed = screen.wait("four quarters", all);
-    let (middle, still) = ((green.x, blue.y), (zoomed[1].x, zoomed[2].y));
-    let off = (middle.0.abs_diff(still.0), middle.1.abs_diff(still.1));
-    assert!(off.0 <= 2 && off.1 <= 1, "{zoomed:?} from {fitted:?}");
-    assert!(zoomed[0].wide > red.wide, "{zoomed:?} from {fitted:?}");
 
     let from = (green.x, blue.y);
     let to = (from.0 - 6, from.1 - 3);
