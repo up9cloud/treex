@@ -21,7 +21,7 @@ make help                             # every parameter and its current value
 make hooks         # once per clone: installs the checkers, runs the gate on every commit
 make gate          # every quick check at once, about two seconds
 make spec          # every requirement, and how it is checked
-make limits        # speed, memory and size against the best so far
+make limits        # speed, memory and size against the last runs
 make test          # the Rust suite
 make page-test     # drives the real browser page (needs node)
 make browser-test  # the same page in Chromium and on a phone's screen, with an accessibility check
@@ -48,7 +48,7 @@ A failed job says why in its annotations, which the Actions API gives without a 
 
 ### `make limits`
 
-Speed, memory and size are compared with the best result so far; the rules are in [the spec](docs/spec/limits.md). A commit that touches the program does it by itself, which takes about twenty seconds. It needs Linux with `perf`.
+Speed, memory and size are compared with the average of the last five runs; the rules are in [the spec](docs/spec/limits.md). A commit that touches the program does it by itself, which takes about twenty seconds. It needs Linux with `perf`.
 
 ### `make page-test`
 

@@ -67,7 +67,7 @@ gate: ## Every quick check, all at once: what the commit hook and CI run
 spec: ## Every requirement of docs/spec, and how it is checked
 	node tool/spec.mjs
 
-limits: ## Speed, memory and size against the best so far (Linux)
+limits: ## Speed, memory and size against the last runs (Linux)
 	node tool/limits.mjs
 
 deps: ## Known vulnerabilities and licenses of the dependencies

@@ -51,7 +51,7 @@ export function check(output, { items, problems } = requirements()) {
     else if (item.kind === "Limit") {
       if (!(item.id in LIMITS)) fail(item, "nothing in tool/limits.mjs measures it");
       else if (!(item.id in measured)) fail(item, "never measured; run `make limits`");
-      item.title += `: ${measured[item.id]} ${LIMITS[item.id]?.unit}`;
+      item.title += `: ${measured[item.id]?.at(-1)} ${LIMITS[item.id]?.unit}`;
       groups.measured.push(item);
     } else if (inBrowsers.includes(item.id)) groups["in a browser, by CI"].push(item);
     else {

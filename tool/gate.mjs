@@ -2,7 +2,7 @@
 // `make tools` installs what it needs, `make hooks` runs it on each commit.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { baseline, compare, pageSize } from "./limits.mjs";
+import { baseline, isWorse, mean, pageSize } from "./limits.mjs";
 import { report } from "./report.mjs";
 import { check as checkSpec } from "./spec.mjs";
 
@@ -44,8 +44,8 @@ async function tests() {
 }
 
 async function page() {
-  const [before, now] = [baseline()["limits.page"], pageSize()];
-  return compare("limits.page", before, now) > 0 ? [`${now} bytes compressed, the best was ${before}; run \`make limits\``] : [];
+  const [runs, now] = [baseline()["limits.page"] ?? [], pageSize()];
+  return isWorse("limits.page", runs, now) ? [`${now} bytes compressed, the average was ${Math.round(mean(runs))}; run \`make limits\``] : [];
 }
 
 async function javascript() {
@@ -63,6 +63,7 @@ const checks = {
   ]),
   "tests and spec": tests,
   "page size": page,
+  "limit rules": plain("node", ["--test", "tool/limits.test.mjs"]),
   javascript,
   "duplicated code": plain(`${NPM_BIN}/jscpd`, [
     "src", "tests", "tool", "--min-tokens", "70", "--similarity", "0.8", "--threshold", "0", "--reporters", "console",

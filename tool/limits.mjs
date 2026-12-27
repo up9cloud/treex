@@ -1,4 +1,4 @@
-// Measures every Limit of docs/spec/limits.md against the best result so far.
+// Measures every Limit of docs/spec/limits.md against the average of its last runs.
 //   (nothing)         measure, and record what changed
 //   --staged          the same for a commit, only when it touches the program
 //   --message <file>  refuse a commit that records a worse result without a reason
@@ -12,10 +12,12 @@ import zlib from "node:zlib";
 
 const BASELINE = "tool/baseline.json";
 const TREEX = path.resolve("target/release/treex");
-// The baseline too: a refused commit leaves a raised one staged.
+// The baseline too: a refused commit leaves its new numbers staged.
 const AFFECTS = /^(src\/|Cargo\.(toml|lock)$|tool\/(limits\.mjs|baseline\.json)$)/;
 
-// `share` is relative to the baseline, `plus` is in the unit itself.
+const KEEP = 5;
+
+// `share` is relative to the average, `plus` is in the unit itself.
 export const LIMITS = {
   "limits.binary": { unit: "bytes", share: 0.01 },
   "limits.page": { unit: "bytes", share: 0.01 },
@@ -30,16 +32,21 @@ const machine = os.cpus()[0].model;
 
 export const pageSize = () => zlib.gzipSync(fs.readFileSync("src/web/assets/index.html")).length;
 
-/** -1 better, 0 within the measuring error, 1 worse. */
-export function compare(id, before, now) {
+export const mean = (runs) => runs.reduce((sum, run) => sum + run, 0) / runs.length;
+
+export function isWorse(id, runs, now) {
   const { share = 0, plus = 0 } = LIMITS[id];
-  const error = before * share + plus;
-  return now < before - error ? -1 : now > before + error ? 1 : 0;
+  return runs.length > 0 && now > mean(runs) * (1 + share) + plus;
 }
+
+/** The runs to compare the next one with. A worse one starts over: with a reason given, the old speed is not coming back. */
+export const settle = (id, runs, now) => (isWorse(id, runs, now) ? [now] : [...runs, now].slice(-KEEP));
 
 export function baseline(revision) {
   try {
-    return JSON.parse(revision === undefined ? read(BASELINE) : git("show", `${revision}:${BASELINE}`));
+    const { machine: from, ...runs } = JSON.parse(revision === undefined ? read(BASELINE) : git("show", `${revision}:${BASELINE}`));
+    // commits up to 5472568 hold one number instead of a list
+    return { machine: from, ...Object.fromEntries(Object.entries(runs).map(([id, all]) => [id, [all].flat()])) };
   } catch {
     return {};
   }
@@ -119,10 +126,10 @@ async function main(staged) {
       console.log(`     ${id}: ${now} ${unit}, not compared: the baseline is from another machine`);
       continue;
     }
-    const change = id in before ? compare(id, before[id], now) : -1;
-    if (change) after[id] = now;
-    const verdict = { "-1": "new best", 0: "ok", 1: "WORSE" }[change];
-    console.log(`     ${id}: ${now} ${unit}, was ${before[id] ?? "never measured"}: ${verdict}`);
+    const runs = before[id] ?? [];
+    after[id] = settle(id, runs, now);
+    const average = runs.length ? `average of the last ${runs.length}: ${Math.round(mean(runs))}` : "never measured before";
+    console.log(`     ${id}: ${now} ${unit}, ${average}: ${isWorse(id, runs, now) ? "WORSE" : "ok"}`);
   }
   fs.writeFileSync(BASELINE, `${JSON.stringify(after, null, 2)}\n`);
   if (staged) git("add", BASELINE);
@@ -130,10 +137,10 @@ async function main(staged) {
 
 function message(file) {
   const [before, after] = [baseline("HEAD"), baseline("")];
-  const worse = Object.keys(LIMITS).filter((id) => id in before && !(after[id] <= before[id]));
+  const worse = Object.keys(LIMITS).filter((id) => id in before && !(id in after && !isWorse(id, before[id], after[id].at(-1))));
   if (!worse.length || /^Slower: \S/m.test(read(file))) return;
   console.error("This commit makes treex slower or bigger:");
-  for (const id of worse) console.error(`  ${id}: ${before[id]} -> ${after[id]} ${LIMITS[id].unit}`);
+  for (const id of worse) console.error(`  ${id}: ${Math.round(mean(before[id]))} -> ${after[id]?.at(-1)} ${LIMITS[id].unit}`);
   console.error("Make it cheaper. If the cost is needed, add a line `Slower: <why>` to the message.");
   process.exitCode = 1;
 }

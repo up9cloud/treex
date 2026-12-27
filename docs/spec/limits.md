@@ -1,12 +1,13 @@
 # Limits
 
-No number here is a wish. `tool/baseline.json` holds the best result so far, and every commit that touches the program is measured against it:
+No number here is a wish. `tool/baseline.json` holds the last five accepted runs, and every commit that touches the program is compared with their average:
 
 | result | what happens |
 | --- | --- |
-| better by more than the measuring error | the baseline is lowered in the same commit |
-| within the measuring error | nothing |
-| worse by more than that | the commit is refused until its message has a line `Slower: <why>`; the baseline then moves to the new value |
+| better, or within the measuring error | it joins the last five in the same commit |
+| worse by more than that | the commit is refused until its message has a line `Slower: <why>`; the average then starts over from the new value |
+
+Never the best run ever: it may have been luck, and once a slowdown has a reason, the old speed is no longer what to expect. Small losses can add up without being refused; `git log -p tool/baseline.json` shows every run.
 
 `make limits` measures without committing. The numbers belong to the machine they were taken on, so another one compares only the size of the page, which is the same everywhere.
 
