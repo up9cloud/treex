@@ -31,7 +31,7 @@ make check-all     # every feature combination compiles on its own
 make windows       # type-check for Windows without pushing to find out
 ```
 
-All but `make limits` run in CI (`.github/workflows/main.yml` — one workflow, with the release jobs gated on `github.ref_type == 'tag'` so a tag cannot skip them). `make check-all` is not busywork: each feature is advertised as optional, so each has to build alone, and it has caught the binary failing to compile without `web` more than once.
+All but `make limits` run in CI (`.github/workflows/main.yml` — one workflow, where a tag skips them only if the same commit already passed them on `master`). `make check-all` is not busywork: each feature is advertised as optional, so each has to build alone, and it has caught the binary failing to compile without `web` more than once.
 
 Coloring needs `bat` on the machine, and the dimming tests need `git`. The tests that use it return early without one rather than failing, so a box with no `bat` still runs green — and proves less. Install `bat` before trusting a green run on anything about colors. The same goes for `tests/screen.rs`, which needs `tmux` and `chafa`: it runs treex in a real terminal, clicks in it and reads the screen.
 
@@ -94,7 +94,7 @@ Three things are easy to break without noticing:
 
 ## Releasing
 
-A `v*` tag runs every check — fmt, clippy, MSRV, three OSes, the eight feature combinations, the browser page — then checks the tag against `Cargo.toml`, builds binaries for five targets, cuts a GitHub release, publishes to crates.io and pings Telegram.
+A `v*` tag on a commit whose `master` run passed goes straight to the build; on any other it first runs every check — fmt, clippy, MSRV, three OSes, the eight feature combinations, the browser page. It then looks for new advisories, checks the tag against `Cargo.toml`, builds binaries for five targets, cuts a GitHub release, publishes to crates.io and pings Telegram.
 
 **Pushing the tag is the point of no return**: a published version can be yanked but never re-uploaded. Everything before it can still be undone.
 

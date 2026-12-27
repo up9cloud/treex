@@ -18,7 +18,30 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
+  # A tag on a commit that already passed on master goes straight to the build.
+  # No answer counts as not passed. A job that is skipped would skip all that
+  # need it, so this one always runs.
+  passed:
+    name: Already passed on master
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      before: ${{ steps.look.outputs.before }}
+    steps:
+      - id: look
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs"
+          count=$(gh api "$runs?head_sha=$GITHUB_SHA&branch=master&event=push&status=success" -q .total_count || echo 0)
+          echo "$count passed runs of $GITHUB_SHA on master"
+          if [ "$count" -gt 0 ]; then echo "before=true" >> "$GITHUB_OUTPUT"; fi
+
   check:
+    needs: [passed]
+    if: needs.passed.outputs.before != 'true'
     name: Check all
     runs-on: ubuntu-latest
     steps:
@@ -43,6 +66,8 @@ jobs:
       - run: .tools/cargo-deny check
 
   semver:
+    needs: [passed]
+    if: needs.passed.outputs.before != 'true'
     name: The library API only breaks with a minor bump
     runs-on: ubuntu-latest
     steps:
@@ -60,6 +85,8 @@ jobs:
           esac
 
   msrv:
+    needs: [passed]
+    if: needs.passed.outputs.before != 'true'
     name: MSRV (1.88)
     runs-on: ubuntu-latest
     steps:
@@ -140,8 +167,15 @@ jobs:
           fi
 
   build:
-    if: github.ref_type == 'tag'
-    needs: [version, check, dependencies, semver, msrv, test, features, page]
+    needs: [passed, version, check, dependencies, semver, msrv, test, features, page]
+    # Every check by name: one skipped for any other reason must not pass for done.
+    if: >-
+      ${{ !cancelled() && github.ref_type == 'tag'
+      && needs.version.result == 'success' && needs.dependencies.result == 'success'
+      && (needs.passed.outputs.before == 'true'
+      || (needs.check.result == 'success' && needs.semver.result == 'success'
+      && needs.msrv.result == 'success' && needs.test.result == 'success'
+      && needs.features.result == 'success' && needs.page.result == 'success')) }}
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     # a warning in a dependency must not be able to block a release
@@ -192,7 +226,7 @@ jobs:
             *.zip
 
   release:
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' }}
     needs: [build]
     name: GitHub release
     runs-on: ubuntu-latest
@@ -212,7 +246,7 @@ jobs:
   # Last, and only once every target has compiled: a crates.io version cannot be
   # replaced, only yanked, so this is the step with no way back.
   publish:
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' }}
     needs: [build]
     name: Publish to crates.io
     runs-on: ubuntu-latest
@@ -232,7 +266,7 @@ jobs:
 
   notify:
     if: ${{ !cancelled() }}
-    needs: [check, dependencies, semver, msrv, test, features, page, version, build, release, publish]
+    needs: [passed, check, dependencies, semver, msrv, test, features, page, version, build, release, publish]
     runs-on: ubuntu-latest
     steps:
       - id: set_status
