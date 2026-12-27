@@ -20,7 +20,7 @@ export function requirements(dir = "docs/spec") {
     if (file.endsWith("README.md")) continue;
     for (const section of fs.readFileSync(file, "utf8").split(/^(?=#{1,3} )/m)) {
       const heading = section.split("\n", 1)[0];
-      if (section.includes("⚠️**fork**")) problems.push(`${file}: undecided: ${heading}`);
+      if (section.includes("NEEDS CLARIFICATION")) problems.push(`${file}: undecided: ${heading}`);
       if (!heading.startsWith("### ")) continue;
       const [, kind, title, id] = HEADING.exec(heading) ?? [];
       if (!id) problems.push(`${file}: no kind or ID: ${heading}`);

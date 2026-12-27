@@ -93,12 +93,12 @@ impl Screen {
     }
 
     /// Waits until the screen stops changing: half a redraw has rows that are
-    /// about to move.
+    /// about to move. With the colors, as every cell of a picture is a `▄`.
     fn settle(&self) {
         let last = std::cell::RefCell::new(String::new());
         self.wait("the same screen twice", |screen| {
             std::thread::sleep(Duration::from_millis(150));
-            let now = screen.text();
+            let now = screen.tmux(&["capture-pane", "-p", "-e"]);
             (last.replace(now.clone()) == now).then_some(())
         });
     }
