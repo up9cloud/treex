@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { count } from "./comments.mjs";
 import { isWorse, settle } from "./limits.mjs";
 
 const print = (runs, now) => settle("limits.print", runs, now); // measuring error: 1%
@@ -29,4 +30,20 @@ test("a first run has nothing to be worse than", () => {
 test("an error in the unit itself", () => {
   assert.equal(isWorse("limits.idle", [0], 20), false);
   assert.equal(isWorse("limits.idle", [0], 30), true);
+});
+
+test("comments have no measuring error", () => {
+  assert.equal(isWorse("limits.comments", [7.31, 7.31, 7.31, 7.31, 7.31], 7.31), false);
+  assert.equal(isWorse("limits.comments", [7.31, 7.31, 7.31, 7.31, 7.31], 7.32), true);
+});
+
+test("what counts as a comment", () => {
+  const cases = [
+    ["*.rs", "// why\nlet a = 1; // same line\n\n", 1, 1],
+    ["*.rs", "//! docs\n/// docs\nfn a() {}", 0, 1],
+    ["*.mjs", "/** one\n * two */\nlet a;\n// oxlint-disable-next-line x\nlet b;", 2, 2],
+    ["*.html", "<!-- one\ntwo -->\n<p>\n/* css */\na {}", 3, 2],
+    ["*.sh", "#!/bin/sh\n# why\n# shellcheck disable=SC1\nls", 1, 2],
+  ];
+  for (const [kind, text, comments, code] of cases) assert.deepEqual(count(text, kind), { comments, code }, text);
 });

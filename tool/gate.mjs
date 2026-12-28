@@ -2,6 +2,7 @@
 // `make tools` installs what it needs, `make hooks` runs it on each commit.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { comments } from "./comments.mjs";
 import { baseline, isWorse, mean, pageSize } from "./limits.mjs";
 import { report } from "./report.mjs";
 import { check as checkSpec } from "./spec.mjs";
@@ -45,7 +46,13 @@ async function tests() {
 
 async function page() {
   const [runs, now] = [baseline()["limits.page"] ?? [], pageSize()];
-  return isWorse("limits.page", runs, now) ? [`${now} bytes compressed, the average was ${Math.round(mean(runs))}; run \`make limits\``] : [];
+  return isWorse("limits.page", runs, now) ? [`${now} bytes compressed, the average was ${mean(runs)}; run \`make limits\``] : [];
+}
+
+// In a commit, limits.mjs compares and records it right after the gate.
+async function commentsRecorded() {
+  const [recorded, now] = [baseline()["limits.comments"]?.at(-1), comments().share];
+  return process.argv.includes("--staged") || recorded === now ? [] : [`${now} per 100 lines of code, recorded: ${recorded}; run \`make limits\``];
 }
 
 async function javascript() {
@@ -63,6 +70,7 @@ const checks = {
   ]),
   "tests and spec": tests,
   "page size": page,
+  comments: commentsRecorded,
   "limit rules": plain("node", ["--test", "tool/limits.test.mjs"]),
   javascript,
   "duplicated code": plain(`${NPM_BIN}/jscpd`, [

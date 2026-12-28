@@ -44,6 +44,7 @@ A failed job says why in its annotations, which the Actions API gives without a 
 - **Behavior is in [the spec](docs/spec/README.md) first**, and every requirement there has a test. Change the spec, see its test fail, then change the code.
 - **No duplicated code.**
 - **No function over 100 lines.**
+- **A commit that adds more comments than usual says why**, in a `Comments: <why>` line; how they are counted is in [the spec](docs/spec/limits.md).
 - **A commit that adds lines of code says why**, in a `Growth: <why>` line of its message. First look for what can be shared or deleted, but never save lines by making the code harder to read.
 
 ### `make limits`

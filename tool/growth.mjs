@@ -1,12 +1,13 @@
 // commit-msg: when a commit adds more code than it removes, its message says why.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { CODE } from "./comments.mjs";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 1 << 28 });
 
 const byFile = new Map();
 let file;
-for (const line of git("diff", "--cached", "--unified=0", "--no-renames", "--no-color", "--no-ext-diff", "--", "*.rs", "*.mjs", "*.html", "*.sh").split("\n")) {
+for (const line of git("diff", "--cached", "--unified=0", "--no-renames", "--no-color", "--no-ext-diff", "--", ...CODE).split("\n")) {
   const header = /^(?:---|\+\+\+) (?:[ab]\/(.*)|\/dev\/null)$/.exec(line);
   if (header) file = header[1] ?? file;
   else if (/^[+-]\s*\S/.test(line)) byFile.set(file, (byFile.get(file) ?? 0) + (line[0] === "+" ? 1 : -1));

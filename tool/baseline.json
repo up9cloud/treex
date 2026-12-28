@@ -2,22 +2,30 @@
   "machine": "13th Gen Intel(R) Core(TM) i5-13500",
   "limits.binary": [
     1545056,
+    1545304,
     1545304
   ],
   "limits.page": [
+    14883,
     14883,
     14883
   ],
   "limits.print": [
     326099381,
-    327110182
+    327110182,
+    326046800
   ],
   "limits.memory": [
     10664,
-    10628
+    10628,
+    10620
   ],
   "limits.idle": [
     0,
-    10
+    10,
+    0
+  ],
+  "limits.comments": [
+    6.91
   ]
 }
